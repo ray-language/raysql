@@ -261,53 +261,13 @@ pub fn to_text(v: Value) -> Option<string> {
 /// A float the way PostgreSQL 12+ prints a float8: the shortest digits that read back the same,
 /// in exponent form when the exponent is below -4 or at least 15 (`1e+15`, `1e-05`).
 pub fn fmt_float(f: float) -> string {
-    if (f != f) {
-        return "NaN";
-    }
     if (f == 1.0 / 0.0) {
         return "Infinity";
     }
     if (f == -1.0 / 0.0) {
         return "-Infinity";
     }
-    // to_string gives the shortest digits, but always positional ("1e100" is 101 characters).
-    let s = to_string(f);
-    let neg = s.starts_with("-");
-    let body = if (neg) { s.substring(1, s.len()) } else { s };
-    let point = body.index_of(".").unwrap_or(body.len());
-    let all = body.replace(".", "");
-    // the digits without leading zeros, and the decimal exponent of the first one
-    var lead = 0;
-    while (lead < all.len() && all[lead] == '0') {
-        lead = lead + 1;
-    }
-    if (lead == all.len()) {
-        return if (neg) { "-0" } else { "0" };
-    }
-    var end = all.len();
-    while (end > lead && all[end - 1] == '0') {
-        end = end - 1;
-    }
-    let digits = all.substring(lead, end);
-    let e = point - lead - 1;
-    let sign = if (neg) { "-" } else { "" };
-    if (e < -4 || e >= 15) {
-        let mant = if (digits.len() > 1) {
-            digits.substring(0, 1) + "." + digits.substring(1, digits.len())
-        } else {
-            digits
-        };
-        let ae = if (e < 0) { -e } else { e };
-        let es = if (ae < 10) { "0${ae}" } else { to_string(ae) };
-        return sign + mant + "e" + if (e < 0) { "-" } else { "+" } + es;
-    }
-    if (e < 0) {
-        return sign + "0." + "0".repeat(-e - 1) + digits;
-    }
-    if (digits.len() <= e + 1) {
-        return sign + digits + "0".repeat(e + 1 - digits.len());
-    }
-    sign + digits.substring(0, e + 1) + "." + digits.substring(e + 1, digits.len())
+    math.format_float(f, "shortest", 0)
 }
 
 /// Orders two non-null values of comparable types: negative, zero or positive.

@@ -317,9 +317,7 @@ pub fn writer(w: WalState, inbox: Channel<WalMsg>, failed: Reply) {
     var pending: [WalMsg] = [];
     while (true) {
         let first = if (pending.len() > 0) {
-            let m = pending[0];
-            pending = pending.slice(1, pending.len());
-            m
+            remove_at(pending, 0)
         } else {
             match (recv(inbox)) {
                 Option.Some(m) => m,

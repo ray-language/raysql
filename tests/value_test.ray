@@ -1,4 +1,3 @@
-import std/math;
 import value;
 from value import Value, Ty;
 import exec;
@@ -18,8 +17,7 @@ fn floats_print_like_postgres() {
     assert_eq(value.fmt_float(-0.000123), "-0.000123");
     assert_eq(value.fmt_float(0.1 + 0.2), "0.30000000000000004");
     assert_eq(value.fmt_float(0.0), "0");
-    // from its bits: the VM merges the literals 0.0 and -0.0 into one constant (finding #298)
-    assert_eq(value.fmt_float(math.float_from_bits(math.MIN_INT)), "-0");
+    assert_eq(value.fmt_float(-0.0), "-0");
     assert_eq(value.fmt_float(1.0 / 0.0), "Infinity");
     assert_eq(value.fmt_float(0.0 / 0.0), "NaN");
 }
@@ -33,10 +31,10 @@ fn code_of(r: Result<Value, value.SqlError>) -> string {
 
 @test
 fn input_functions() {
-    assert_eq(value.key_of(value.parse_as(" 42", Ty.Int).ok().unwrap()), "i42");
+    assert_eq(value.key_of(value.parse_as(" 42", Ty.Int).unwrap()), "i42");
     assert_eq(code_of(value.parse_as("4x", Ty.Int)), "22P02");
     assert_eq(code_of(value.parse_as("99999999999999999999", Ty.Int)), "22003");
-    assert_eq(value.key_of(value.parse_as("on", Ty.Bool).ok().unwrap()), "bt");
+    assert_eq(value.key_of(value.parse_as("on", Ty.Bool).unwrap()), "bt");
     assert_eq(code_of(value.parse_as("maybe", Ty.Bool)), "22P02");
     assert_eq(code_of(value.parse_as("inf", Ty.Real)), "ok");
     assert_eq(code_of(value.parse_as("1e3", Ty.Real)), "ok");

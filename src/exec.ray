@@ -1284,15 +1284,10 @@ fn best(rows: [([Value], [Value])], order: [SortKey], k: int) -> [([Value], [Val
                 lo = mid + 1;
             }
         }
-        if (top.len() < k) {
-            top.push(r);
+        insert_at(top, lo, r);
+        if (top.len() > k) {
+            let _ = top.pop();
         }
-        var j = top.len() - 1;
-        while (j > lo) {
-            top[j] = top[j - 1];
-            j = j - 1;
-        }
-        top[lo] = r;
     }
     top
 }

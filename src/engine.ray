@@ -94,8 +94,6 @@ pub fn start(dir: string, checkpoint_bytes: int) -> Result<Started, string> {
     }
 }
 
-// The values sent on `ready` are annotated lets: a Result literal sent straight into a channel does
-// not compile natively (E0282, finding #280).
 fn boot(
     dir: string,
     checkpoint_bytes: int,
@@ -105,16 +103,14 @@ fn boot(
     let (db, gen, notes) = match (recover(dir)) {
         Result.Ok(x) => x,
         Result.Err(e) => {
-            let failed: Result<[string], string> = Result.Err(e);
-            send(ready, failed);
+            send(ready, Result.Err(e));
             return;
         },
     };
     let w = match (wal.open_log(dir, gen)) {
         Result.Ok(w) => w,
         Result.Err(e) => {
-            let failed: Result<[string], string> = Result.Err(e);
-            send(ready, failed);
+            send(ready, Result.Err(e));
             return;
         },
     };
@@ -127,8 +123,7 @@ fn boot(
             failure(SqlError { code: "58030", message: "could not write to the log" }, "I")
         );
     });
-    let started: Result<[string], string> = Result.Ok(notes);
-    send(ready, started);
+    send(ready, Result.Ok(notes));
     serve(db, gen, size, checkpoint_bytes, log, inbox);
 }
 
