@@ -164,7 +164,9 @@ Unos 580 bytes por fila: cada celda es un valor de un enum dentro de un array.
 
 ## Hallazgos de dogfood
 
-En `../findings/open/raysql-1.27.85.md`:
+En `../findings/open/raysql-1.27.85.md`. Re-medido con 1.27.86 y db 0.7.0: #298, #299, #301 y #303 arreglados; #300 parcial (`query_opt`); #302 documentado.
+
+Lo que se encontró con 1.27.85:
 
 - **#298 [B]**: la VM junta las constantes `0.0` y `-0.0`, y en un programa que tenga las dos, una sale
   con el signo de la otra. El nativo no lo hace. Salió al comparar el formato de float8 con PostgreSQL.
