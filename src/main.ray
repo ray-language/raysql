@@ -1,0 +1,89 @@
+//! raysql: a SQL database that speaks the PostgreSQL protocol.
+
+import std/crypto;
+import std/fs;
+import net/webserver;
+import server;
+import config;
+import pgwire;
+
+const VERSION: string = "0.1.0";
+
+fn usage() -> string {
+    `raysql ${VERSION}: a SQL database that speaks the PostgreSQL protocol
+
+  raysql serve [--config raysql.toml]
+  raysql passwd NAME          reads a password from stdin, prints a [users] entry
+  raysql version
+`
+}
+
+fn option(argv: [string], name: string, default: string) -> string {
+    var i = 0;
+    while (i < argv.len()) {
+        if (argv[i] == name && i + 1 < argv.len()) {
+            return argv[i + 1];
+        }
+        i = i + 1;
+    }
+    default
+}
+
+fn serve(argv: [string]) -> Result<int, string> {
+    let path = option(argv, "--config", "raysql.toml");
+    let cfg = if (fs.exists(path)) {
+        config.load(path)?
+    } else if (path == "raysql.toml") {
+        return Result.Err("no raysql.toml here (copy raysql.example.toml) or pass --config");
+    } else {
+        return Result.Err("${path}: no such file");
+    };
+    let s = server.start(cfg)?;
+    print(
+        "raysql ${VERSION}: listening on ${cfg.host}:${s.port}, data in ${cfg.data}, ${if (cfg.trust) { "trust auth" } else { "${cfg.users.len()} user(s), SCRAM-SHA-256" }}${if (cfg.tls_cert != "") { ", TLS" } else { "" }}"
+    );
+    recv(webserver.shutdown_signals());
+    server.stop(s);
+    print("raysql: stopped");
+    Result.Ok(0)
+}
+
+fn passwd(argv: [string]) -> Result<int, string> {
+    if (argv.len() < 2) {
+        return Result.Err("usage: raysql passwd NAME");
+    }
+    let line = input().unwrap_or("").trim();
+    if (line == "") {
+        return Result.Err("no password on stdin");
+    }
+    let v = pgwire.make_verifier(line, crypto.random_bytes(16), 4096);
+    print("${argv[1]} = \"${pgwire.verifier_text(v)}\"");
+    Result.Ok(0)
+}
+
+fn main() -> int {
+    let argv = args();
+    if (argv.len() == 0) {
+        print(usage());
+        return 2;
+    }
+    let r = match (argv[0]) {
+        "serve" => serve(argv),
+        "passwd" => passwd(argv),
+        "version" => {
+            print("raysql ${VERSION}");
+            Result.Ok(0)
+        },
+        _ => {
+            print(usage());
+            return 2;
+        },
+    };
+    match (r) {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            eprint("raysql: ${e}");
+            1
+        },
+    }
+}

@@ -1,0 +1,13 @@
+# raysql configuration. Copy to raysql.toml.
+
+[server]
+listen = "127.0.0.1:5544"
+data = "data"
+checkpoint_mb = 64        # a snapshot is written when the log grows this much
+auth = "scram"            # "scram" (SCRAM-SHA-256) or "trust" (anyone, any user; development only)
+tls_cert = ""             # PEM files: with both set, clients may ask for TLS (sslmode=require)
+tls_key = ""
+
+[users]
+# `echo 'a password' | raysql passwd app` prints a line like this one; a plain password works too
+app = "change-me"

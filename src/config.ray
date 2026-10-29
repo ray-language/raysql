@@ -1,0 +1,112 @@
+//! `raysql.toml`: where to listen and keep the data, and who may connect.
+//!
+//! ```toml
+//! [server]
+//! listen = "127.0.0.1:5544"
+//! data = "data"
+//! checkpoint_mb = 64        # a snapshot is written when the log grows this much
+//! auth = "scram"            # "scram" (SCRAM-SHA-256) or "trust" (anyone, any user)
+//! tls_cert = ""             # PEM files: with both set, clients may ask for TLS
+//! tls_key = ""
+//!
+//! [users]
+//! app = "SCRAM-SHA-256$4096:…"   # from `raysql passwd app` (a plain password works too)
+//! ```
+
+import std/fs;
+import std/toml;
+import std/crypto;
+from pgwire import Verifier, make_verifier, parse_verifier;
+
+pub struct Config {
+    host: string,
+    port: int,
+    data: string,
+    checkpoint_bytes: int,
+    trust: bool,
+    users: Map<string, Verifier>,
+    /// The PEM texts (not paths: `net.tls_accept` takes the contents), "" without TLS.
+    tls_cert: string,
+    tls_key: string,
+}
+
+pub fn defaults() -> Config {
+    Config {
+        host: "127.0.0.1",
+        port: 5544,
+        data: "data",
+        checkpoint_bytes: 64 * 1024 * 1024,
+        trust: false,
+        users: Map.new(),
+        tls_cert: "",
+        tls_key: ""
+    }
+}
+
+pub fn load(path: string) -> Result<Config, string> {
+    parse(fs.read_file(path)?)
+}
+
+fn str_of(e: [toml.TomlEntry], key: string, default: string) -> Result<string, string> {
+    match (toml.toml_get(e, key)) {
+        Option.Some(toml.TomlValue.TStr(s)) => Result.Ok(s),
+        Option.Some(_) => Result.Err("${key} must be a string"),
+        Option.None => Result.Ok(default),
+    }
+}
+
+/// A user's entry: a stored SCRAM verifier, or a plain password turned into one at startup.
+pub fn verifier_of(entry: string) -> Verifier {
+    match (parse_verifier(entry)) {
+        Option.Some(v) => v,
+        Option.None => make_verifier(entry, crypto.random_bytes(16), 4096),
+    }
+}
+
+pub fn parse(src: string) -> Result<Config, string> {
+    let e = toml.parse_toml(src)?;
+    var c = defaults();
+    let listen = str_of(e, "server.listen", "${c.host}:${c.port}")?;
+    let i = listen.last_index_of(":").ok_or("server.listen must be HOST:PORT")?;
+    c.host = listen.substring(0, i);
+    c.port = parse_int(listen.substring(i + 1, listen.len())).ok_or("server.listen: bad port")?;
+    c.data = str_of(e, "server.data", c.data)?;
+    c.checkpoint_bytes = match (toml.toml_get(e, "server.checkpoint_mb")) {
+        Option.Some(toml.TomlValue.TInt(n)) => n * 1024 * 1024,
+        Option.Some(_) => return Result.Err("server.checkpoint_mb must be an integer"),
+        Option.None => c.checkpoint_bytes,
+    };
+    let a = str_of(e, "server.auth", "scram")?;
+    if (a != "scram" && a != "trust") {
+        return Result.Err("server.auth must be \"scram\" or \"trust\"");
+    }
+    c.trust = a == "trust";
+    let cert_path = str_of(e, "server.tls_cert", "")?;
+    let key_path = str_of(e, "server.tls_key", "")?;
+    if ((cert_path == "") != (key_path == "")) {
+        return Result.Err("server.tls_cert and server.tls_key go together");
+    }
+    if (cert_path != "") {
+        c.tls_cert = fs.read_file(cert_path)
+            .map_err(fn(m: string) -> string { "server.tls_cert: ${m}" })?;
+        c.tls_key = fs.read_file(key_path)
+            .map_err(fn(m: string) -> string { "server.tls_key: ${m}" })?;
+    }
+    for entry in e {
+        match (entry.key.strip_prefix("users.")) {
+            Option.Some(name) => {
+                match (entry.value) {
+                    toml.TomlValue.TStr(s) => c.users.insert(name, verifier_of(s)),
+                    _ => return Result.Err("users.${name} must be a string"),
+                }
+            },
+            Option.None => { },
+        }
+    }
+    if (!c.trust && c.users.len() == 0) {
+        return Result.Err(
+            "no [users]: add one (raysql passwd NAME prints an entry) or set auth = \"trust\""
+        );
+    }
+    Result.Ok(c)
+}

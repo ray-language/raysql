@@ -1,0 +1,1770 @@
+//! Names to positions, types to operators, and a plan for each query.
+//!
+//! An untyped string literal or parameter takes the type of what it meets (`id = '5'` reads '5'
+//! as a bigint). A subquery that reads no column of the queries around it runs once, here, and
+//! becomes a constant; one that does (correlated) runs for each row.
+
+from value import
+    Value,
+    Ty,
+    SqlError,
+    err,
+    ty_name,
+    same_ty,
+    cast,
+    key_of,
+    is_null,
+    parse_ty,
+    fmt_float;
+from ast import Expr, SelItem, FromItem, OrderItem, Select;
+from catalog import Db, Txn, Table, Column, Index, table;
+from plan import BExpr, AggSpec, Access, Source, SortKey, Plan, scan_access;
+from exec import Ctx, run, eval;
+
+const AGGREGATES: [string] = [
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "string_agg",
+    "bool_and",
+    "bool_or",
+    "every"
+];
+
+pub struct ScopeCol {
+    qual: string,
+    name: string,
+    ty: Ty,
+}
+
+pub struct Binder {
+    db: Db,
+    txn: Txn,
+    params: [Value],
+    /// The rows of the queries around the one being bound, innermost last.
+    scopes: [[ScopeCol]],
+    /// Per subquery being bound: whether it read a column of an enclosing query.
+    corr: [bool],
+    /// The type each parameter was given by where it is used.
+    param_tys: Map<int, Ty>,
+    /// false when describing a statement: types only, nothing runs.
+    run_subs: bool,
+    /// The highest `$n` seen.
+    max_param: int,
+}
+
+pub fn new_binder(db: Db, txn: Txn, params: [Value], run_subs: bool) -> Binder {
+    Binder {
+        db: db,
+        txn: txn,
+        params: params,
+        scopes: [],
+        corr: [],
+        param_tys: Map.new(),
+        run_subs: run_subs,
+        max_param: 0
+    }
+}
+
+/// Where an expression is bound: the columns of the row, and for a grouped query the group keys
+/// and the aggregates collected so far.
+pub struct Space {
+    cols: [ScopeCol],
+    grouped: bool,
+    group_keys: [string],
+    group_tys: [Ty],
+    aggs: [AggSpec],
+    /// "" when aggregates are allowed, else the clause that forbids them.
+    no_aggs: string,
+}
+
+pub fn row_space(cols: [ScopeCol], no_aggs: string) -> Space {
+    Space { cols: cols, grouped: false, group_keys: [], group_tys: [], aggs: [], no_aggs: no_aggs }
+}
+
+pub fn table_cols(t: Table, alias: string) -> [ScopeCol] {
+    var out: [ScopeCol] = [];
+    for c in t.cols {
+        out.push(ScopeCol { qual: alias, name: c.name, ty: c.ty });
+    }
+    out
+}
+
+fn ctx_of(b: Binder) -> Ctx {
+    Ctx { db: b.db, txn: b.txn, params: b.params, outer: [] }
+}
+
+// ---- the SQL text of an expression (also its identity for GROUP BY matching)
+
+pub fn sql_of(e: Expr) -> string {
+    match (e) {
+        Expr.Lit(v) => {
+            match (v) {
+                Value.Null => "NULL",
+                Value.Int(n) => to_string(n),
+                Value.Real(f) => fmt_float(f),
+                Value.Bool(x) => if (x) { "true" } else { "false" },
+                Value.Text(s) => quote(s),
+            }
+        },
+        Expr.Str(s) => quote(s),
+        Expr.Param(n) => "$${n}",
+        Expr.Col(q, n) => if (q == "") {
+            n
+        } else {
+            q + "." + n
+        },
+        Expr.Unary(op, a) => if (op == "not") {
+            "(NOT ${sql_of(a)})"
+        } else {
+            "(-${sql_of(a)})"
+        },
+        Expr.Binary(op, a, x) => "(${sql_of(a)} ${op.to_upper()} ${sql_of(x)})",
+        Expr.IsNull(a, neg) => "(${sql_of(a)} IS ${if (neg) { "NOT " } else { "" }}NULL)",
+        Expr.Between(a, lo, hi, neg) => "(${sql_of(a)} ${if (neg) { "NOT " } else { "" }}BETWEEN ${sql_of(lo)} AND ${sql_of(hi)})",
+        Expr.InList(a, items, neg) => {
+            "(${sql_of(a)} ${if (neg) { "NOT " } else { "" }}IN (${join(items.map(sql_of), ", ")}))"
+        },
+        Expr.InSelect(_, _, _) => "(IN subquery)",
+        Expr.Exists(_, _) => "(EXISTS subquery)",
+        Expr.Subquery(_) => "(subquery)",
+        Expr.Like(a, p, neg, ci) => {
+            "(${sql_of(a)} ${if (neg) { "NOT " } else { "" }}${if (ci) { "ILIKE" } else { "LIKE" }} ${sql_of(p)})"
+        },
+        Expr.Case(op, whens, thens, other) => {
+            var s = "CASE";
+            if (op.len() > 0) {
+                s = s + " " + sql_of(op[0]);
+            }
+            for i in 0..whens.len() {
+                s = s + " WHEN ${sql_of(whens[i])} THEN ${sql_of(thens[i])}";
+            }
+            if (other.len() > 0) {
+                s = s + " ELSE ${sql_of(other[0])}";
+            }
+            s + " END"
+        },
+        Expr.Cast(a, t) => "CAST(${sql_of(a)} AS ${ty_name(t)})",
+        Expr.Func(name, args, distinct, star) => {
+            if (star) {
+                "${name}(*)"
+            } else {
+                "${name}(${if (distinct) { "DISTINCT " } else { "" }}${join(args.map(sql_of), ", ")})"
+            }
+        },
+    }
+}
+
+fn quote(s: string) -> string {
+    "'" + s.replace("'", "''") + "'"
+}
+
+/// The column name PostgreSQL gives an output expression.
+fn out_name(e: Expr) -> string {
+    match (e) {
+        Expr.Col(_, n) => n,
+        Expr.Func(name, _, _, _) => if (name == "__distinct") { "?column?" } else { name },
+        Expr.Cast(a, t) => {
+            match (a) {
+                Expr.Col(_, n) => n,
+                _ => match (t) {
+                    Ty.Int => "int8",
+                    Ty.Real => "float8",
+                    Ty.Text => "text",
+                    Ty.Bool => "bool",
+                    Ty.Unknown => "?column?",
+                },
+            }
+        },
+        Expr.Case(_, _, _, _) => "case",
+        Expr.Exists(_, _) => "exists",
+        Expr.Subquery(s) => {
+            if (s.items.len() > 0) {
+                match (s.items[0]) {
+                    SelItem.One(x, alias) => if (alias != "") { alias } else { out_name(x) },
+                    SelItem.All(_) => "?column?",
+                }
+            } else {
+                "?column?"
+            }
+        },
+        _ => "?column?",
+    }
+}
+
+fn has_agg(e: Expr) -> bool {
+    match (e) {
+        Expr.Func(name, args, _, _) => {
+            if (AGGREGATES.contains(name)) {
+                return true;
+            }
+            for a in args {
+                if (has_agg(a)) {
+                    return true;
+                }
+            }
+            false
+        },
+        Expr.Unary(_, a) => has_agg(a),
+        Expr.Binary(_, a, x) => has_agg(a) || has_agg(x),
+        Expr.IsNull(a, _) => has_agg(a),
+        Expr.Between(a, lo, hi, _) => has_agg(a) || has_agg(lo) || has_agg(hi),
+        Expr.InList(a, items, _) => {
+            if (has_agg(a)) {
+                return true;
+            }
+            for i in items {
+                if (has_agg(i)) {
+                    return true;
+                }
+            }
+            false
+        },
+        Expr.InSelect(a, _, _) => has_agg(a),
+        Expr.Like(a, p, _, _) => has_agg(a) || has_agg(p),
+        Expr.Case(op, whens, thens, other) => {
+            for x in op + whens + thens + other {
+                if (has_agg(x)) {
+                    return true;
+                }
+            }
+            false
+        },
+        Expr.Cast(a, _) => has_agg(a),
+        _ => false,
+    }
+}
+
+// ---- expressions
+
+fn resolve(b: Binder, sp: Space, q: string, name: string) -> Result<(BExpr, Ty), SqlError> {
+    var found = -1;
+    var i = 0;
+    for c in sp.cols {
+        if (c.name == name && (q == "" || c.qual == q)) {
+            if (found >= 0) {
+                return err("42702", "column reference \"${name}\" is ambiguous");
+            }
+            found = i;
+        }
+        i = i + 1;
+    }
+    if (found >= 0) {
+        return Result.Ok((BExpr.Col(found), sp.cols[found].ty));
+    }
+    // an enclosing query's column: the subqueries in between become correlated
+    var level = b.scopes.len() - 1;
+    while (level >= 0) {
+        var j = 0;
+        for c in b.scopes[level] {
+            if (c.name == name && (q == "" || c.qual == q)) {
+                for k in level..b.corr.len() {
+                    b.corr[k] = true;
+                }
+                return Result.Ok((BExpr.Outer(b.scopes.len() - level, j), c.ty));
+            }
+            j = j + 1;
+        }
+        level = level - 1;
+    }
+    if (q != "") {
+        var known = false;
+        for c in sp.cols {
+            if (c.qual == q) {
+                known = true;
+            }
+        }
+        if (!known) {
+            return err("42P01", "missing FROM-clause entry for table \"${q}\"");
+        }
+        return err("42703", "column ${q}.${name} does not exist");
+    }
+    err("42703", "column \"${name}\" does not exist")
+}
+
+/// Gives an untyped side the type of the other one.
+fn coerce(b: Binder, e: BExpr, from: Ty, to: Ty) -> Result<BExpr, SqlError> {
+    match (from) {
+        Ty.Unknown => {
+            match (to) {
+                Ty.Unknown => Result.Ok(e),
+                Ty.Text => Result.Ok(e),
+                _ => {
+                    match (e) {
+                        BExpr.Param(i) => {
+                            b.param_tys.insert(i, to);
+                        },
+                        _ => { },
+                    }
+                    // a constant is converted now, so that a bad literal fails at once
+                    match (e) {
+                        BExpr.Const(v) => Result.Ok(BExpr.Const(cast(v, to)?)),
+                        _ => Result.Ok(BExpr.Cast(e, to)),
+                    }
+                },
+            }
+        },
+        _ => Result.Ok(e),
+    }
+}
+
+fn is_num(t: Ty) -> bool {
+    match (t) {
+        Ty.Int => true,
+        Ty.Real => true,
+        _ => false,
+    }
+}
+
+fn op_error<T>(op: string, a: Ty, c: Ty) -> Result<T, SqlError> {
+    err("42883", "operator does not exist: ${ty_name(a)} ${op} ${ty_name(c)}")
+}
+
+// Two types that must be one (comparison, CASE, COALESCE, UNION): the common type, or None.
+fn unify(a: Ty, c: Ty) -> Option<Ty> {
+    if (same_ty(a, c)) {
+        return Option.Some(a);
+    }
+    match ((a, c)) {
+        (Ty.Unknown, x) => Option.Some(x),
+        (x, Ty.Unknown) => Option.Some(x),
+        (Ty.Int, Ty.Real) => Option.Some(Ty.Real),
+        (Ty.Real, Ty.Int) => Option.Some(Ty.Real),
+        _ => Option.None,
+    }
+}
+
+fn need_bool(b: Binder, e: BExpr, t: Ty, clause: string) -> Result<BExpr, SqlError> {
+    match (t) {
+        Ty.Bool => Result.Ok(e),
+        Ty.Unknown => coerce(b, e, t, Ty.Bool),
+        _ => err("42804", "argument of ${clause} must be type boolean, not type ${ty_name(t)}"),
+    }
+}
+
+pub fn bind_expr(b: Binder, e: Expr, sp: Space) -> Result<(BExpr, Ty), SqlError> {
+    let (x, t) = bind_node(b, e, sp)?;
+    Result.Ok((fold(b, x)?, t))
+}
+
+fn is_const(e: BExpr) -> bool {
+    match (e) {
+        BExpr.Const(_) => true,
+        _ => false,
+    }
+}
+
+fn is_bool_const(e: BExpr, v: bool) -> bool {
+    match (e) {
+        BExpr.Const(Value.Bool(x)) => x == v,
+        _ => false,
+    }
+}
+
+// Constant folding, as PostgreSQL's planner does it: an AND with a false side is false, a strict
+// operator with a NULL constant is NULL, both without running the other side; an operator over
+// constants is computed once, here, so that `200 % 0` fails even if no row would reach it.
+fn fold(b: Binder, e: BExpr) -> Result<BExpr, SqlError> {
+    let null = BExpr.Const(Value.Null);
+    let consts = match (e) {
+        BExpr.And(x, y) => {
+            if (is_bool_const(x, false) || is_bool_const(y, false)) {
+                return Result.Ok(BExpr.Const(Value.Bool(false)));
+            }
+            if (is_bool_const(x, true)) {
+                return Result.Ok(y);
+            }
+            if (is_bool_const(y, true)) {
+                return Result.Ok(x);
+            }
+            is_const(x) && is_const(y)
+        },
+        BExpr.Or(x, y) => {
+            if (is_bool_const(x, true) || is_bool_const(y, true)) {
+                return Result.Ok(BExpr.Const(Value.Bool(true)));
+            }
+            if (is_bool_const(x, false)) {
+                return Result.Ok(y);
+            }
+            if (is_bool_const(y, false)) {
+                return Result.Ok(x);
+            }
+            is_const(x) && is_const(y)
+        },
+        BExpr.Arith(_, x, y, _) => {
+            if (is_null_const(x) || is_null_const(y)) {
+                return Result.Ok(null);
+            }
+            is_const(x) && is_const(y)
+        },
+        BExpr.Cmp(_, x, y) => {
+            if (is_null_const(x) || is_null_const(y)) {
+                return Result.Ok(null);
+            }
+            is_const(x) && is_const(y)
+        },
+        BExpr.Concat(x, y) => {
+            if (is_null_const(x) || is_null_const(y)) {
+                return Result.Ok(null);
+            }
+            is_const(x) && is_const(y)
+        },
+        BExpr.Like(x, y, _, _) => {
+            if (is_null_const(x) || is_null_const(y)) {
+                return Result.Ok(null);
+            }
+            is_const(x) && is_const(y)
+        },
+        BExpr.InList(x, items, _) => {
+            // `x IN (NULL, NULL)` is NULL whatever x is
+            var all_null = true;
+            var all = is_const(x);
+            for i in items {
+                all_null = all_null && is_null_const(i);
+                all = all && is_const(i);
+            }
+            if (all_null) {
+                return Result.Ok(null);
+            }
+            all
+        },
+        BExpr.Neg(x) => is_const(x),
+        BExpr.Not(x) => is_const(x),
+        BExpr.IsNull(x, _) => is_const(x),
+        BExpr.Cast(x, _) => is_const(x),
+        BExpr.Call(name, args) => {
+            var all = name != "random";
+            for a in args {
+                all = all && is_const(a);
+            }
+            all
+        },
+        _ => false,
+    };
+    if (!consts) {
+        return Result.Ok(e);
+    }
+    Result.Ok(BExpr.Const(eval(e, [], ctx_of(b))?))
+}
+
+fn is_null_const(e: BExpr) -> bool {
+    match (e) {
+        BExpr.Const(Value.Null) => true,
+        _ => false,
+    }
+}
+
+fn bind_node(b: Binder, e: Expr, sp: Space) -> Result<(BExpr, Ty), SqlError> {
+    if (sp.grouped) {
+        let k = sql_of(e);
+        var i = 0;
+        for g in sp.group_keys {
+            if (g == k) {
+                return Result.Ok((BExpr.Col(i), sp.group_tys[i]));
+            }
+            i = i + 1;
+        }
+    }
+    match (e) {
+        Expr.Lit(v) => {
+            match (v) {
+                Value.Null => Result.Ok((BExpr.Const(v), Ty.Unknown)),
+                Value.Int(_) => Result.Ok((BExpr.Const(v), Ty.Int)),
+                Value.Real(_) => Result.Ok((BExpr.Const(v), Ty.Real)),
+                Value.Bool(_) => Result.Ok((BExpr.Const(v), Ty.Bool)),
+                Value.Text(_) => Result.Ok((BExpr.Const(v), Ty.Text)),
+            }
+        },
+        Expr.Str(s) => Result.Ok((BExpr.Const(Value.Text(s)), Ty.Unknown)),
+        Expr.Param(n) => {
+            if (n > b.max_param) {
+                b.max_param = n;
+            }
+            if (n > b.params.len() && b.run_subs) {
+                return err("08P01", "there is no parameter $${n}");
+            }
+            let t = b.param_tys.get_or(n - 1, Ty.Unknown);
+            let p = BExpr.Param(n - 1);
+            match (t) {
+                Ty.Unknown => Result.Ok((p, Ty.Unknown)),
+                _ => Result.Ok((BExpr.Cast(p, t), t)),
+            }
+        },
+        Expr.Col(q, name) => {
+            if (sp.grouped) {
+                // a column of the source row in a grouped query: only inside an aggregate
+                let (_, _) = resolve(b, row_space(sp.cols, ""), q, name)?;
+                return err(
+                    "42803",
+                    "column \"${if (q == "") { name } else { q + "." + name }}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                );
+            }
+            resolve(b, sp, q, name)
+        },
+        Expr.Unary(op, a) => {
+            let (x, t) = bind_expr(b, a, sp)?;
+            if (op == "not") {
+                return Result.Ok((BExpr.Not(need_bool(b, x, t, "NOT")?), Ty.Bool));
+            }
+            match (t) {
+                Ty.Unknown => Result.Ok((BExpr.Neg(coerce(b, x, t, Ty.Int)?), Ty.Int)),
+                _ => {
+                    if (!is_num(t)) {
+                        return err("42883", "operator does not exist: - ${ty_name(t)}");
+                    }
+                    Result.Ok((BExpr.Neg(x), t))
+                },
+            }
+        },
+        Expr.Binary(op, l, r) => bind_binary(b, op, l, r, sp),
+        Expr.IsNull(a, neg) => {
+            let (x, _) = bind_expr(b, a, sp)?;
+            Result.Ok((BExpr.IsNull(x, neg), Ty.Bool))
+        },
+        Expr.Between(a, lo, hi, neg) => {
+            let ge = Expr.Binary(">=", a, lo);
+            let le = Expr.Binary("<=", a, hi);
+            let both = Expr.Binary("and", ge, le);
+            bind_expr(b, if (neg) { Expr.Unary("not", both) } else { both }, sp)
+        },
+        Expr.InList(a, items, neg) => {
+            let (x, tx) = bind_expr(b, a, sp)?;
+            var t = tx;
+            var bound: [(BExpr, Ty)] = [];
+            for it in items {
+                let (y, ty) = bind_expr(b, it, sp)?;
+                t = match (unify(t, ty)) {
+                    Option.Some(u) => u,
+                    Option.None => return op_error("=", t, ty),
+                };
+                bound.push((y, ty));
+            }
+            let left = coerce(b, x, tx, t)?;
+            var outs: [BExpr] = [];
+            var consts = true;
+            for p in bound {
+                let y = coerce(b, p.0, p.1, t)?;
+                match (y) {
+                    BExpr.Const(_) => { },
+                    _ => consts = false,
+                }
+                outs.push(y);
+            }
+            // a list of constants becomes a set lookup
+            if (consts && outs.len() > 4) {
+                let set: Map<string, bool> = Map.new();
+                var has_null = false;
+                for y in outs {
+                    match (y) {
+                        BExpr.Const(v) => {
+                            if (is_null(v)) {
+                                has_null = true;
+                            } else {
+                                set.insert(key_of(v), true);
+                            }
+                        },
+                        _ => { },
+                    }
+                }
+                return Result.Ok((BExpr.InSet(left, set, has_null, neg), Ty.Bool));
+            }
+            Result.Ok((BExpr.InList(left, outs, neg), Ty.Bool))
+        },
+        Expr.InSelect(a, s, neg) => {
+            let (x, tx) = bind_expr(b, a, sp)?;
+            let (plan, correlated) = bind_sub(b, s, sp)?;
+            if (plan.tys.len() != 1) {
+                return err("42601", "subquery has too many columns");
+            }
+            let t = match (unify(tx, plan.tys[0])) {
+                Option.Some(u) => u,
+                Option.None => return op_error("=", tx, plan.tys[0]),
+            };
+            let left = coerce(b, x, tx, t)?;
+            if (!correlated && b.run_subs) {
+                let rows = run(plan, ctx_of(b))?;
+                let set: Map<string, bool> = Map.new();
+                var has_null = false;
+                for r in rows {
+                    let v = cast(r[0], t)?;
+                    if (is_null(v)) {
+                        has_null = true;
+                    } else {
+                        set.insert(key_of(v), true);
+                    }
+                }
+                return Result.Ok((BExpr.InSet(left, set, has_null, neg), Ty.Bool));
+            }
+            Result.Ok((BExpr.Sub("in", plan, [left], neg), Ty.Bool))
+        },
+        Expr.Exists(s, neg) => {
+            let (plan, correlated) = bind_sub(b, s, sp)?;
+            if (!correlated && b.run_subs) {
+                let rows = run(plan, ctx_of(b))?;
+                return Result.Ok((BExpr.Const(Value.Bool((rows.len() > 0) != neg)), Ty.Bool));
+            }
+            Result.Ok((BExpr.Sub("exists", plan, [], neg), Ty.Bool))
+        },
+        Expr.Subquery(s) => {
+            let (plan, correlated) = bind_sub(b, s, sp)?;
+            if (plan.tys.len() != 1) {
+                return err("42601", "subquery must return only one column");
+            }
+            if (!correlated && b.run_subs) {
+                let rows = run(plan, ctx_of(b))?;
+                if (rows.len() > 1) {
+                    return err(
+                        "21000",
+                        "more than one row returned by a subquery used as an expression"
+                    );
+                }
+                let v = if (rows.len() == 0) { Value.Null } else { rows[0][0] };
+                return Result.Ok((BExpr.Const(v), plan.tys[0]));
+            }
+            Result.Ok((BExpr.Sub("scalar", plan, [], false), plan.tys[0]))
+        },
+        Expr.Like(a, p, neg, ci) => {
+            let (x, tx) = bind_expr(b, a, sp)?;
+            let (y, ty) = bind_expr(b, p, sp)?;
+            for t in [tx, ty] {
+                match (t) {
+                    Ty.Text => { },
+                    Ty.Unknown => { },
+                    _ => return op_error(if (ci) { "~~*" } else { "~~" }, tx, ty),
+                }
+            }
+            Result.Ok((BExpr.Like(x, y, neg, ci), Ty.Bool))
+        },
+        Expr.Case(op, whens, thens, other) => bind_case(b, op, whens, thens, other, sp),
+        Expr.Cast(a, t) => {
+            let (x, from) = bind_expr(b, a, sp)?;
+            match ((from, t)) {
+                (Ty.Real, Ty.Bool) => err("42846", "cannot cast type double precision to boolean"),
+                (Ty.Bool, Ty.Real) => err("42846", "cannot cast type boolean to double precision"),
+                _ => {
+                    match (x) {
+                        BExpr.Const(v) => Result.Ok((BExpr.Const(cast(v, t)?), t)),
+                        BExpr.Param(i) => {
+                            b.param_tys.insert(i, t);
+                            Result.Ok((BExpr.Cast(x, t), t))
+                        },
+                        _ => Result.Ok((BExpr.Cast(x, t), t)),
+                    }
+                },
+            }
+        },
+        Expr.Func(name, args, distinct, star) => {
+            if (AGGREGATES.contains(name)) {
+                return bind_agg(b, name, args, distinct, star, sp);
+            }
+            if (star || distinct) {
+                return err(
+                    "42809",
+                    "DISTINCT or * specified, but ${name} is not an aggregate function"
+                );
+            }
+            bind_call(b, name, args, sp)
+        },
+    }
+}
+
+fn bind_binary(
+    b: Binder,
+    op: string,
+    l: Expr,
+    r: Expr,
+    sp: Space
+) -> Result<(BExpr, Ty), SqlError> {
+    let (x, tx) = bind_expr(b, l, sp)?;
+    let (y, ty) = bind_expr(b, r, sp)?;
+    if (op == "and" || op == "or") {
+        let a = need_bool(b, x, tx, op.to_upper())?;
+        let c = need_bool(b, y, ty, op.to_upper())?;
+        return Result.Ok((if (op == "and") { BExpr.And(a, c) } else { BExpr.Or(a, c) }, Ty.Bool));
+    }
+    if (op == "||") {
+        let a = coerce(b, x, tx, Ty.Text)?;
+        let c = coerce(b, y, ty, Ty.Text)?;
+        return Result.Ok((BExpr.Concat(a, c), Ty.Text));
+    }
+    if (["=", "<", ">", "<=", ">=", "<>"].contains(op)) {
+        let t = match (unify(tx, ty)) {
+            Option.Some(u) => u,
+            Option.None => return op_error(op, tx, ty),
+        };
+        // two untyped sides compare as text
+        let target = match (t) {
+            Ty.Unknown => Ty.Text,
+            _ => t,
+        };
+        return Result.Ok(
+            (BExpr.Cmp(op, coerce(b, x, tx, target)?, coerce(b, y, ty, target)?), Ty.Bool)
+        );
+    }
+    // arithmetic
+    let t = match ((tx, ty)) {
+        (Ty.Unknown, Ty.Unknown) => Ty.Int,
+        (Ty.Unknown, o) => o,
+        (o, Ty.Unknown) => o,
+        (Ty.Int, Ty.Int) => Ty.Int,
+        (Ty.Real, Ty.Real) => Ty.Real,
+        (Ty.Int, Ty.Real) => Ty.Real,
+        (Ty.Real, Ty.Int) => Ty.Real,
+        _ => return op_error(op, tx, ty),
+    };
+    if (!is_num(t)) {
+        return op_error(op, tx, ty);
+    }
+    if (op == "%" && !same_ty(t, Ty.Int)) {
+        return op_error(op, tx, ty);
+    }
+    Result.Ok((BExpr.Arith(op, coerce(b, x, tx, t)?, coerce(b, y, ty, t)?, t), t))
+}
+
+fn bind_case(
+    b: Binder,
+    op: [Expr],
+    whens: [Expr],
+    thens: [Expr],
+    other: [Expr],
+    sp: Space
+) -> Result<(BExpr, Ty), SqlError> {
+    var operand: [BExpr] = [];
+    var opty = Ty.Unknown;
+    if (op.len() > 0) {
+        let (x, t) = bind_expr(b, op[0], sp)?;
+        operand.push(x);
+        opty = t;
+    }
+    var ws: [BExpr] = [];
+    for w in whens {
+        let (x, t) = bind_expr(b, w, sp)?;
+        if (op.len() > 0) {
+            let u = match (unify(opty, t)) {
+                Option.Some(u) => u,
+                Option.None => return op_error("=", opty, t),
+            };
+            ws.push(coerce(b, x, t, u)?);
+            if (operand.len() > 0) {
+                operand[0] = coerce(b, operand[0], opty, u)?;
+            }
+        } else {
+            ws.push(need_bool(b, x, t, "CASE/WHEN")?);
+        }
+    }
+    var results: [(BExpr, Ty)] = [];
+    for t in thens + other {
+        results.push(bind_expr(b, t, sp)?);
+    }
+    var rt = Ty.Unknown;
+    for r in results {
+        rt = match (unify(rt, r.1)) {
+            Option.Some(u) => u,
+            Option.None => {
+                return err(
+                    "42804",
+                    "CASE types ${ty_name(rt)} and ${ty_name(r.1)} cannot be matched"
+                );
+            },
+        };
+    }
+    let final_ty = match (rt) {
+        Ty.Unknown => Ty.Text,
+        _ => rt,
+    };
+    var ts: [BExpr] = [];
+    for r in results {
+        ts.push(widen(b, r.0, r.1, final_ty)?);
+    }
+    let n = thens.len();
+    let elses = if (other.len() > 0) { [ts[n]] } else { [] };
+    Result.Ok((BExpr.Case(operand, ws, ts.slice(0, n), elses), final_ty))
+}
+
+// An int where a float is wanted, or an untyped literal where a type is wanted.
+fn widen(b: Binder, e: BExpr, from: Ty, to: Ty) -> Result<BExpr, SqlError> {
+    match ((from, to)) {
+        (Ty.Int, Ty.Real) => Result.Ok(BExpr.Cast(e, Ty.Real)),
+        (Ty.Unknown, _) => coerce(b, e, from, to),
+        _ => Result.Ok(e),
+    }
+}
+
+fn bind_agg(
+    b: Binder,
+    name: string,
+    args: [Expr],
+    distinct: bool,
+    star: bool,
+    sp: Space
+) -> Result<(BExpr, Ty), SqlError> {
+    if (sp.no_aggs != "") {
+        return err("42803", "aggregate functions are not allowed in ${sp.no_aggs}");
+    }
+    if (!sp.grouped) {
+        return err("42803", "aggregate function calls cannot be nested");
+    }
+    if (star && name != "count") {
+        return err("42809", "${name}(*) is not an aggregate function");
+    }
+    let want = if (name == "string_agg") { 2 } else { 1 };
+    if (!star && args.len() != want) {
+        return err("42883", "function ${name} with ${args.len()} argument(s) does not exist");
+    }
+    // the arguments are over the source row, where aggregates are not allowed
+    let inner = row_space(sp.cols, "aggregate function calls");
+    var bound: [BExpr] = [];
+    var t = Ty.Int;
+    if (!star) {
+        let (x, tx) = bind_expr(b, args[0], inner)?;
+        t = tx;
+        var arg = x;
+        match (name) {
+            "sum" => {
+                t = match (tx) {
+                    Ty.Unknown => return err("42725", "function sum(unknown) is not unique"),
+                    _ => tx,
+                };
+                if (!is_num(t)) {
+                    return err("42883", "function sum(${ty_name(t)}) does not exist");
+                }
+            },
+            "avg" => {
+                if (!is_num(tx)) {
+                    return err("42883", "function avg(${ty_name(tx)}) does not exist");
+                }
+                t = Ty.Real;
+            },
+            "count" => {
+                t = Ty.Int;
+            },
+            "string_agg" => {
+                arg = coerce(b, x, tx, Ty.Text)?;
+                t = Ty.Text;
+            },
+            "min" => {
+                if (same_ty(tx, Ty.Unknown)) {
+                    arg = coerce(b, x, tx, Ty.Text)?;
+                    t = Ty.Text;
+                }
+            },
+            "max" => {
+                if (same_ty(tx, Ty.Unknown)) {
+                    arg = coerce(b, x, tx, Ty.Text)?;
+                    t = Ty.Text;
+                }
+            },
+            _ => {
+                arg = need_bool(b, x, tx, name)?;
+                t = Ty.Bool;
+            },
+        }
+        bound.push(arg);
+        if (name == "string_agg") {
+            let (sep, ts) = bind_expr(b, args[1], inner)?;
+            bound.push(coerce(b, sep, ts, Ty.Text)?);
+        }
+    }
+    let slot = sp.group_keys.len() + sp.aggs.len();
+    sp.aggs.push(AggSpec { name: name, args: bound, distinct: distinct, star: star, ty: t });
+    Result.Ok((BExpr.Col(slot), t))
+}
+
+fn bind_call(b: Binder, name: string, args: [Expr], sp: Space) -> Result<(BExpr, Ty), SqlError> {
+    var xs: [BExpr] = [];
+    var ts: [Ty] = [];
+    for a in args {
+        let (x, t) = bind_expr(b, a, sp)?;
+        xs.push(x);
+        ts.push(t);
+    }
+    let n = xs.len();
+    // argument types: "t" text, "i" int, "n" number (int or float), "a" any
+    let (sig, ret) = match (name) {
+        "lower" => ("t", "t"),
+        "upper" => ("t", "t"),
+        "length" => ("t", "i"),
+        "char_length" => ("t", "i"),
+        "octet_length" => ("t", "i"),
+        "abs" => ("n", "same"),
+        "sign" => ("n", "same"),
+        "round" => (if (n == 2) { "ni" } else { "n" }, "same"),
+        "trunc" => ("n", "same"),
+        "floor" => ("n", "r"),
+        "ceil" => ("n", "r"),
+        "ceiling" => ("n", "r"),
+        "sqrt" => ("n", "r"),
+        "exp" => ("n", "r"),
+        "ln" => ("n", "r"),
+        "power" => ("nn", "r"),
+        "pow" => ("nn", "r"),
+        "mod" => ("ii", "i"),
+        "pi" => ("", "r"),
+        "random" => ("", "r"),
+        "substr" => (if (n == 3) { "tii" } else { "ti" }, "t"),
+        "substring" => (if (n == 3) { "tii" } else { "ti" }, "t"),
+        "left" => ("ti", "t"),
+        "right" => ("ti", "t"),
+        "strpos" => ("tt", "i"),
+        "replace" => ("ttt", "t"),
+        "repeat" => ("ti", "t"),
+        "reverse" => ("t", "t"),
+        "trim" => (if (n == 2) { "tt" } else { "t" }, "t"),
+        "btrim" => (if (n == 2) { "tt" } else { "t" }, "t"),
+        "ltrim" => (if (n == 2) { "tt" } else { "t" }, "t"),
+        "rtrim" => (if (n == 2) { "tt" } else { "t" }, "t"),
+        "lpad" => (if (n == 3) { "tit" } else { "ti" }, "t"),
+        "rpad" => (if (n == 3) { "tit" } else { "ti" }, "t"),
+        "concat" => ("*", "t"),
+        "concat_ws" => ("*", "t"),
+        "coalesce" => ("*", "unify"),
+        "greatest" => ("*", "unify"),
+        "least" => ("*", "unify"),
+        "nullif" => ("aa", "first"),
+        "__distinct" => ("aa", "b"),
+        _ => {
+            return err("42883", "function ${name}(${join(ts.map(ty_name), ", ")}) does not exist");
+        },
+    };
+    if (sig != "*" && sig.len() != n) {
+        return err("42883", "function ${name}(${join(ts.map(ty_name), ", ")}) does not exist");
+    }
+    if (sig == "*" && n == 0) {
+        return err("42883", "function ${name}() does not exist");
+    }
+    var out: [BExpr] = [];
+    if (ret == "unify" || name == "nullif" || name == "__distinct") {
+        var u = Ty.Unknown;
+        for t in ts {
+            u = match (unify(u, t)) {
+                Option.Some(x) => x,
+                Option.None => {
+                    return err(
+                        "42804",
+                        "${name.to_upper()} types ${ty_name(u)} and ${ty_name(t)} cannot be matched"
+                    );
+                },
+            };
+        }
+        let target = match (u) {
+            Ty.Unknown => Ty.Text,
+            _ => u,
+        };
+        for i in 0..n {
+            out.push(widen(b, xs[i], ts[i], target)?);
+        }
+        let rt = if (name == "__distinct") {
+            Ty.Bool
+        } else if (name == "nullif") {
+            match (ts[0]) {
+                Ty.Unknown => Ty.Text,
+                _ => ts[0],
+            }
+        } else {
+            target
+        };
+        return Result.Ok((BExpr.Call(name, out), rt));
+    }
+    let sc = sig.chars();
+    for i in 0..n {
+        let want = if (sig == "*") { 'a' } else { sc[i] };
+        let t = ts[i];
+        let x = match (want) {
+            't' => {
+                match (t) {
+                    Ty.Text => xs[i],
+                    Ty.Unknown => xs[i],
+                    _ => {
+                        return err(
+                            "42883",
+                            "function ${name}(${join(ts.map(ty_name), ", ")}) does not exist"
+                        );
+                    },
+                }
+            },
+            'i' => {
+                match (t) {
+                    Ty.Int => xs[i],
+                    Ty.Unknown => coerce(b, xs[i], t, Ty.Int)?,
+                    _ => {
+                        return err(
+                            "42883",
+                            "function ${name}(${join(ts.map(ty_name), ", ")}) does not exist"
+                        );
+                    },
+                }
+            },
+            'n' => {
+                match (t) {
+                    Ty.Int => xs[i],
+                    Ty.Real => xs[i],
+                    Ty.Unknown => coerce(b, xs[i], t, Ty.Real)?,
+                    _ => {
+                        return err(
+                            "42883",
+                            "function ${name}(${join(ts.map(ty_name), ", ")}) does not exist"
+                        );
+                    },
+                }
+            },
+            _ => xs[i],
+        };
+        out.push(x);
+    }
+    let rt = match (ret) {
+        "t" => Ty.Text,
+        "i" => Ty.Int,
+        "r" => Ty.Real,
+        "b" => Ty.Bool,
+        _ => {
+            match (ts[0]) {
+                Ty.Unknown => Ty.Real,
+                _ => ts[0],
+            }
+        },
+    };
+    Result.Ok((BExpr.Call(name, out), rt))
+}
+
+// A subquery: bound with the current row as its enclosing scope.
+fn bind_sub(b: Binder, s: Select, sp: Space) -> Result<(Plan, bool), SqlError> {
+    b.scopes.push(sp.cols);
+    b.corr.push(false);
+    let r = bind_select(b, s);
+    b.scopes.pop();
+    let correlated = b.corr.pop().unwrap_or(false);
+    match (r) {
+        Result.Ok(p) => Result.Ok((p, correlated)),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+/// A boolean condition (WHERE, ON, HAVING).
+pub fn bind_cond(b: Binder, e: Expr, sp: Space, clause: string) -> Result<BExpr, SqlError> {
+    let (x, t) = bind_expr(b, e, sp)?;
+    need_bool(b, x, t, clause)
+}
+
+/// An expression with no columns (LIMIT, OFFSET, VALUES outside a table).
+fn bind_const_int(b: Binder, e: Expr, clause: string) -> Result<BExpr, SqlError> {
+    let (x, t) = bind_expr(b, e, row_space([], clause))?;
+    match (t) {
+        Ty.Int => Result.Ok(x),
+        Ty.Unknown => coerce(b, x, t, Ty.Int),
+        Ty.Real => Result.Ok(BExpr.Cast(x, Ty.Int)),
+        _ => err("42804", "argument of ${clause} must be type bigint, not type ${ty_name(t)}"),
+    }
+}
+
+// ---- queries
+
+fn select_names(s: Select) -> [string] {
+    var out: [string] = [];
+    for it in s.items {
+        match (it) {
+            SelItem.One(e, alias) => out.push(if (alias != "") { alias } else { out_name(e) }),
+            SelItem.All(_) => out.push(""),
+        }
+    }
+    out
+}
+
+pub fn bind_select(b: Binder, s: Select) -> Result<Plan, SqlError> {
+    var plan = bind_core(b, s)?;
+    if (s.set_op == "") {
+        return Result.Ok(plan);
+    }
+    // a set operation: every arm the same width; ORDER BY by output position or name
+    var arm = s;
+    var p = plan;
+    while (arm.set_op != "") {
+        let rhs_sel = arm.set_rhs[0];
+        var core_sel = rhs_sel;
+        core_sel.order_by = [];
+        core_sel.limit = [];
+        core_sel.offset = [];
+        let rhs = bind_core(b, core_sel)?;
+        if (rhs.tys.len() != plan.tys.len()) {
+            return err(
+                "42601",
+                "each ${arm.set_op.to_upper()} query must have the same number of columns"
+            );
+        }
+        for i in 0..plan.tys.len() {
+            match (unify(plan.tys[i], rhs.tys[i])) {
+                Option.Some(u) => plan.tys[i] = u,
+                Option.None => {
+                    return err(
+                        "42804",
+                        "${arm.set_op.to_upper()} types ${ty_name(plan.tys[i])} and ${ty_name(rhs.tys[i])} cannot be matched"
+                    );
+                },
+            }
+        }
+        p.set_op = arm.set_op;
+        p.set_all = arm.set_all;
+        p.rhs = [rhs];
+        p = rhs;
+        arm = rhs_sel;
+    }
+    // every arm converts to the common types
+    var q = plan;
+    while (true) {
+        for i in 0..plan.tys.len() {
+            q.outputs[i] = widen(b, q.outputs[i], q.tys[i], plan.tys[i])?;
+            q.tys[i] = plan.tys[i];
+        }
+        if (q.set_op == "") {
+            break;
+        }
+        q = q.rhs[0];
+    }
+    var pos: [(int, bool, bool)] = [];
+    for o in s.order_by {
+        let k = match (o.expr) {
+            Expr.Lit(Value.Int(n)) => {
+                if (n < 1 || n > plan.names.len()) {
+                    return err("42P10", "ORDER BY position ${n} is not in select list");
+                }
+                n - 1
+            },
+            Expr.Col("", name) => {
+                match (plan.names.position(name)) {
+                    Option.Some(i) => i,
+                    Option.None => {
+                        return err(
+                            "0A000",
+                            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: \"${name}\" is not a result column"
+                        );
+                    },
+                }
+            },
+            _ => {
+                return err(
+                    "0A000",
+                    "invalid UNION/INTERSECT/EXCEPT ORDER BY clause (order by a result column)"
+                );
+            },
+        };
+        pos.push((k, o.desc, nulls_first(o)));
+    }
+    plan.order_pos = pos;
+    Result.Ok(plan)
+}
+
+fn nulls_first(o: OrderItem) -> bool {
+    if (o.nulls == 1) {
+        true
+    } else if (o.nulls == 2) {
+        false
+    } else {
+        o.desc
+    }
+}
+
+fn bind_core(b: Binder, s0: Select) -> Result<Plan, SqlError> {
+    var s = s0;
+    // ---- FROM
+    var sources: [Source] = [];
+    var cols: [ScopeCol] = [];
+    var seen_alias: [string] = [];
+    for f in s.from {
+        if (seen_alias.contains(f.alias)) {
+            return err("42712", "table name \"${f.alias}\" specified more than once");
+        }
+        seen_alias.push(f.alias);
+        var scs: [ScopeCol] = [];
+        var sub: [Plan] = [];
+        if (f.sub.len() > 0) {
+            let p = bind_select(b, f.sub[0])?;
+            for i in 0..p.names.len() {
+                scs.push(ScopeCol { qual: f.alias, name: p.names[i], ty: p.tys[i] });
+            }
+            sub.push(p);
+        } else {
+            let t = table(b.db, f.table)?;
+            scs = table_cols(t, f.alias);
+        }
+        sources.push(
+            Source {
+                table: f.table,
+                sub: sub,
+                width: scs.len(),
+                base: cols.len(),
+                join: if (f.join == "") { "inner" } else { f.join },
+                on: [],
+                filter: [],
+                access: scan_access()
+            }
+        );
+        cols = cols + scs;
+    }
+    // ON conditions: over the joined row so far (and, for simplicity, the whole scope)
+    var i = 0;
+    for f in s.from {
+        if (f.on.len() > 0) {
+            let c = bind_cond(b, f.on[0], row_space(cols, "JOIN conditions"), "JOIN/ON")?;
+            sources[i].on = conjuncts(c);
+        }
+        i = i + 1;
+    }
+    // ---- WHERE
+    var where_: [BExpr] = [];
+    if (s.where_.len() > 0) {
+        where_ = conjuncts(bind_cond(b, s.where_[0], row_space(cols, "WHERE"), "WHERE")?);
+    }
+    // ---- the select list, `*` expanded
+    var items: [(Expr, string)] = [];
+    for it in s.items {
+        match (it) {
+            SelItem.All(q) => {
+                var any = false;
+                for c in cols {
+                    if (q == "" || c.qual == q) {
+                        items.push((Expr.Col(c.qual, c.name), c.name));
+                        any = true;
+                    }
+                }
+                if (!any && q != "") {
+                    return err("42P01", "missing FROM-clause entry for table \"${q}\"");
+                }
+                if (s.from.len() == 0 && q == "") {
+                    return err("42601", "SELECT * with no tables specified is not valid");
+                }
+            },
+            SelItem.One(e, alias) => items.push((e, if (alias != "") { alias } else { out_name(e) })),
+        }
+    }
+    var grouped = s.group_by.len() > 0;
+    for it in items {
+        if (has_agg(it.0)) {
+            grouped = true;
+        }
+    }
+    if (s.having.len() > 0) {
+        grouped = true;
+    }
+    for o in s.order_by {
+        if (has_agg(o.expr)) {
+            grouped = true;
+        }
+    }
+    // GROUP BY 1 and GROUP BY alias name select-list entries
+    var group_exprs: [Expr] = [];
+    for g in s.group_by {
+        let resolved = match (g) {
+            Expr.Lit(Value.Int(n)) => {
+                if (n < 1 || n > items.len()) {
+                    return err("42P10", "GROUP BY position ${n} is not in select list");
+                }
+                items[n - 1].0
+            },
+            Expr.Col("", name) => {
+                if (resolve(b, row_space(cols, ""), "", name).is_err()) {
+                    var hit = g;
+                    for it in items {
+                        if (it.1 == name) {
+                            hit = it.0;
+                        }
+                    }
+                    hit
+                } else {
+                    g
+                }
+            },
+            _ => g,
+        };
+        group_exprs.push(resolved);
+    }
+    var sp = row_space(cols, "");
+    var group_keys: [BExpr] = [];
+    if (grouped) {
+        var keys: [string] = [];
+        var tys: [Ty] = [];
+        for g in group_exprs {
+            let (x, t) = bind_expr(b, g, row_space(cols, "GROUP BY"))?;
+            group_keys.push(x);
+            keys.push(sql_of(g));
+            tys.push(t);
+        }
+        sp = Space {
+            cols: cols,
+            grouped: true,
+            group_keys: keys,
+            group_tys: tys,
+            aggs: [],
+            no_aggs: ""
+        };
+    }
+    var outputs: [BExpr] = [];
+    var names: [string] = [];
+    var tys: [Ty] = [];
+    for it in items {
+        let (x, t) = bind_expr(b, it.0, sp)?;
+        // an untyped output is text
+        outputs.push(x);
+        tys.push(match (t) {
+            Ty.Unknown => Ty.Text,
+            _ => t,
+        });
+        names.push(it.1);
+    }
+    var having: [BExpr] = [];
+    if (s.having.len() > 0) {
+        having = conjuncts(bind_cond(b, s.having[0], sp, "HAVING")?);
+    }
+    // ---- ORDER BY (a set operation re-binds it by position in bind_select)
+    var order: [SortKey] = [];
+    if (s.set_op == "") {
+        for o in s.order_by {
+            let nf = nulls_first(o);
+            let by_output = match (o.expr) {
+                Expr.Lit(Value.Int(n)) => {
+                    if (n < 1 || n > outputs.len()) {
+                        return err("42P10", "ORDER BY position ${n} is not in select list");
+                    }
+                    n - 1
+                },
+                Expr.Col("", name) => names.position(name).unwrap_or(-1),
+                _ => -1,
+            };
+            if (by_output >= 0) {
+                order.push(SortKey { expr: outputs[by_output], desc: o.desc, nulls_first: nf });
+            } else {
+                if (s.distinct) {
+                    return err(
+                        "42P10",
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+                    );
+                }
+                let (x, _) = bind_expr(b, o.expr, sp)?;
+                order.push(SortKey { expr: x, desc: o.desc, nulls_first: nf });
+            }
+        }
+    }
+    var limit: [BExpr] = [];
+    var offset: [BExpr] = [];
+    if (s.set_op == "") {
+        if (s.limit.len() > 0) {
+            limit.push(bind_const_int(b, s.limit[0], "LIMIT")?);
+        }
+        if (s.offset.len() > 0) {
+            offset.push(bind_const_int(b, s.offset[0], "OFFSET")?);
+        }
+    } else {
+        if (s.limit.len() > 0) {
+            limit.push(bind_const_int(b, s.limit[0], "LIMIT")?);
+        }
+        if (s.offset.len() > 0) {
+            offset.push(bind_const_int(b, s.offset[0], "OFFSET")?);
+        }
+    }
+    var plan = Plan {
+        sources: sources,
+        where_: [],
+        grouped: grouped,
+        group_keys: group_keys,
+        aggs: sp.aggs,
+        having: having,
+        outputs: outputs,
+        names: names,
+        tys: tys,
+        distinct: s.distinct,
+        order: order,
+        order_pos: [],
+        limit: limit,
+        offset: offset,
+        set_op: "",
+        set_all: false,
+        rhs: [],
+        never: false
+    };
+    place(b, plan, where_)?;
+    Result.Ok(plan)
+}
+
+/// Splits a condition at its ANDs.
+pub fn conjuncts(e: BExpr) -> [BExpr] {
+    match (e) {
+        BExpr.And(a, c) => conjuncts(a) + conjuncts(c),
+        _ => [e],
+    }
+}
+
+// The columns of the current row an expression reads; -1 in the list when it holds a subquery
+// that runs per row (it may read anything).
+fn refs(e: BExpr, out: [int]) {
+    match (e) {
+        BExpr.Col(i) => out.push(i),
+        BExpr.Neg(a) => refs(a, out),
+        BExpr.Not(a) => refs(a, out),
+        BExpr.And(a, c) => {
+            refs(a, out);
+            refs(c, out);
+        },
+        BExpr.Or(a, c) => {
+            refs(a, out);
+            refs(c, out);
+        },
+        BExpr.Arith(_, a, c, _) => {
+            refs(a, out);
+            refs(c, out);
+        },
+        BExpr.Cmp(_, a, c) => {
+            refs(a, out);
+            refs(c, out);
+        },
+        BExpr.Concat(a, c) => {
+            refs(a, out);
+            refs(c, out);
+        },
+        BExpr.IsNull(a, _) => refs(a, out),
+        BExpr.InList(a, items, _) => {
+            refs(a, out);
+            for x in items {
+                refs(x, out);
+            }
+        },
+        BExpr.InSet(a, _, _, _) => refs(a, out),
+        BExpr.Like(a, c, _, _) => {
+            refs(a, out);
+            refs(c, out);
+        },
+        BExpr.Case(op, ws, ts, el) => {
+            for x in op + ws + ts + el {
+                refs(x, out);
+            }
+        },
+        BExpr.Cast(a, _) => refs(a, out),
+        BExpr.Call(_, args) => {
+            for x in args {
+                refs(x, out);
+            }
+        },
+        BExpr.Sub(_, _, left, _) => {
+            out.push(-1);
+            for x in left {
+                refs(x, out);
+            }
+        },
+        _ => { },
+    }
+}
+
+fn max_ref(e: BExpr) -> int {
+    let out: [int] = [];
+    refs(e, out);
+    var m = -2;
+    for x in out {
+        if (x == -1) {
+            return 1 << 40;
+        }
+        if (x > m) {
+            m = x;
+        }
+    }
+    m
+}
+
+fn min_ref(e: BExpr) -> int {
+    let out: [int] = [];
+    refs(e, out);
+    var m = 1 << 40;
+    for x in out {
+        if (x < m) {
+            m = x;
+        }
+    }
+    m
+}
+
+fn source_of(plan: Plan, col: int) -> int {
+    var i = 0;
+    for s in plan.sources {
+        if (col >= s.base && col < s.base + s.width) {
+            return i;
+        }
+        i = i + 1;
+    }
+    plan.sources.len() - 1
+}
+
+// Puts each WHERE conjunct at the first join step that has its columns, and picks how each table
+// is reached: an index probe on `col = <known value>`, a hash join on `left = right`, or a scan.
+fn place(b: Binder, plan: Plan, where_: [BExpr]) -> Result<int, SqlError> {
+    for c in where_ {
+        if (is_bool_const(c, false) || is_null_const(c)) {
+            plan.where_ = [BExpr.Const(Value.Bool(false))];
+            plan.never = true;
+            return Result.Ok(0);
+        }
+    }
+    if (plan.sources.len() == 0) {
+        plan.where_ = where_;
+        return Result.Ok(0);
+    }
+    for c in where_ {
+        let m = max_ref(c);
+        if (m >= (1 << 40)) {
+            plan.where_.push(c);
+        } else if (m < 0) {
+            plan.sources[0].filter.push(c);
+        } else {
+            plan.sources[source_of(plan, m)].filter.push(c);
+        }
+    }
+    var j = 0;
+    for s in plan.sources {
+        if (s.sub.len() == 0) {
+            let t = table(b.db, s.table)?;
+            // equalities between a column of this source and something already known
+            var pool: [BExpr] = s.on;
+            if (s.join != "left") {
+                pool = pool + s.filter;
+            }
+            var chosen = false;
+            for ix in t.indexes {
+                var keys: [BExpr] = [];
+                var used: [int] = [];
+                for col in ix.cols {
+                    var k = 0;
+                    var found = false;
+                    for c in pool {
+                        match (key_side(c, s.base + col, s.base)) {
+                            Option.Some(other) => {
+                                if (!found) {
+                                    keys.push(other);
+                                    used.push(k);
+                                    found = true;
+                                }
+                            },
+                            Option.None => { },
+                        }
+                        k = k + 1;
+                    }
+                    if (!found) {
+                        break;
+                    }
+                }
+                if (keys.len() == ix.cols.len()) {
+                    s.access = Access {
+                        kind: "probe",
+                        index: ix.name,
+                        keys: keys,
+                        key_left: [],
+                        key_right: []
+                    };
+                    drop_used(s, pool, used);
+                    chosen = true;
+                    break;
+                }
+            }
+            if (!chosen && j > 0) {
+                hash_join(s, pool);
+            }
+        } else if (j > 0) {
+            var pool: [BExpr] = s.on;
+            if (s.join != "left") {
+                pool = pool + s.filter;
+            }
+            hash_join(s, pool);
+        }
+        j = j + 1;
+    }
+    Result.Ok(0)
+}
+
+// `col = e` or `e = col` where e reads only columns before `base`: e.
+fn key_side(c: BExpr, col: int, base: int) -> Option<BExpr> {
+    match (c) {
+        BExpr.Cmp("=", x, y) => {
+            if (is_col(x, col) && max_ref(y) < base) {
+                return Option.Some(y);
+            }
+            if (is_col(y, col) && max_ref(x) < base) {
+                return Option.Some(x);
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn is_col(e: BExpr, col: int) -> bool {
+    match (e) {
+        BExpr.Col(i) => i == col,
+        BExpr.Cast(BExpr.Col(i), _) => i == col,
+        _ => false,
+    }
+}
+
+// Removes the conditions an access path took over from ON and the filter.
+fn drop_used(s: Source, pool: [BExpr], used: [int]) {
+    var taken: [BExpr] = [];
+    for k in used {
+        taken.push(pool[k]);
+    }
+    let n_on = s.on.len();
+    var on: [BExpr] = [];
+    var filter: [BExpr] = [];
+    var k = 0;
+    for c in pool {
+        if (!used.contains(k)) {
+            if (k < n_on) {
+                on.push(c);
+            } else {
+                filter.push(c);
+            }
+        }
+        k = k + 1;
+    }
+    s.on = on;
+    if (s.join != "left") {
+        s.filter = filter;
+    }
+}
+
+fn hash_join(s: Source, pool: [BExpr]) {
+    var left: [BExpr] = [];
+    var right: [BExpr] = [];
+    var used: [int] = [];
+    var k = 0;
+    for c in pool {
+        match (c) {
+            BExpr.Cmp("=", x, y) => {
+                let lo = s.base;
+                let hi = s.base + s.width;
+                let x_left = max_ref(x) < lo && max_ref(x) >= 0;
+                let y_left = max_ref(y) < lo && max_ref(y) >= 0;
+                let x_right = min_ref(x) >= lo && max_ref(x) < hi;
+                let y_right = min_ref(y) >= lo && max_ref(y) < hi;
+                if (x_left && y_right) {
+                    left.push(x);
+                    right.push(y);
+                    used.push(k);
+                } else if (y_left && x_right) {
+                    left.push(y);
+                    right.push(x);
+                    used.push(k);
+                }
+            },
+            _ => { },
+        }
+        k = k + 1;
+    }
+    if (left.len() > 0) {
+        s.access = Access { kind: "hash", index: "", keys: [], key_left: left, key_right: right };
+        drop_used(s, pool, used);
+    }
+}
+
+/// Plans the WHERE of a single-table statement (UPDATE, DELETE): the conjuncts and, if an index
+/// covers them, the probe keys.
+pub fn single_access(b: Binder, t: Table, where_: [BExpr]) -> (Access, [BExpr]) {
+    for ix in t.indexes {
+        var keys: [BExpr] = [];
+        var used: [int] = [];
+        for col in ix.cols {
+            var k = 0;
+            var found = false;
+            for c in where_ {
+                match (key_side(c, col, 0)) {
+                    Option.Some(other) => {
+                        if (!found) {
+                            keys.push(other);
+                            used.push(k);
+                            found = true;
+                        }
+                    },
+                    Option.None => { },
+                }
+                k = k + 1;
+            }
+            if (!found) {
+                break;
+            }
+        }
+        if (keys.len() == ix.cols.len()) {
+            var rest: [BExpr] = [];
+            var k = 0;
+            for c in where_ {
+                if (!used.contains(k)) {
+                    rest.push(c);
+                }
+                k = k + 1;
+            }
+            return (
+                Access { kind: "probe", index: ix.name, keys: keys, key_left: [], key_right: [] },
+                rest
+            );
+        }
+    }
+    (scan_access(), where_)
+}
+
+/// Converts a bound value to a column's type for storing, with PostgreSQL's assignment rules.
+pub fn assign(
+    b: Binder,
+    e: BExpr,
+    from: Ty,
+    c: Column,
+    table_name: string
+) -> Result<BExpr, SqlError> {
+    match ((from, c.ty)) {
+        (Ty.Unknown, _) => coerce(b, e, from, c.ty),
+        (Ty.Int, Ty.Real) => Result.Ok(BExpr.Cast(e, Ty.Real)),
+        (Ty.Real, Ty.Int) => Result.Ok(BExpr.Cast(e, Ty.Int)),
+        (Ty.Int, Ty.Text) => Result.Ok(BExpr.Cast(e, Ty.Text)),
+        (Ty.Real, Ty.Text) => Result.Ok(BExpr.Cast(e, Ty.Text)),
+        (Ty.Bool, Ty.Text) => Result.Ok(BExpr.Cast(e, Ty.Text)),
+        _ => {
+            if (same_ty(from, c.ty)) {
+                Result.Ok(e)
+            } else {
+                err(
+                    "42804",
+                    "column \"${c.name}\" is of type ${ty_name(c.ty)} but expression is of type ${ty_name(from)}"
+                )
+            }
+        },
+    }
+}
+
+/// A select list over the columns of one row (RETURNING): outputs, names, types.
+pub fn bind_items(
+    b: Binder,
+    items: [SelItem],
+    cols: [ScopeCol]
+) -> Result<([BExpr], [string], [Ty]), SqlError> {
+    var outs: [BExpr] = [];
+    var names: [string] = [];
+    var tys: [Ty] = [];
+    let sp = row_space(cols, "RETURNING");
+    for it in items {
+        match (it) {
+            SelItem.All(q) => {
+                var i = 0;
+                for c in cols {
+                    if (q == "" || c.qual == q) {
+                        outs.push(BExpr.Col(i));
+                        names.push(c.name);
+                        tys.push(c.ty);
+                    }
+                    i = i + 1;
+                }
+            },
+            SelItem.One(e, alias) => {
+                let (x, t) = bind_expr(b, e, sp)?;
+                outs.push(x);
+                names.push(if (alias != "") { alias } else { out_name(e) });
+                tys.push(match (t) {
+                    Ty.Unknown => Ty.Text,
+                    _ => t,
+                });
+            },
+        }
+    }
+    Result.Ok((outs, names, tys))
+}

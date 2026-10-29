@@ -1,0 +1,42 @@
+//! The answer to one statement, as the engine sends it to a connection.
+
+from value import Value, Ty, SqlError;
+
+pub struct Reply {
+    names: [string],
+    tys: [Ty],
+    rows: [[Value]],
+    has_rows: bool,
+    /// The command tag ("SELECT 3", "INSERT 0 1", …); "" when the statement failed.
+    tag: string,
+    error: [SqlError],
+    notices: [string],
+    /// The transaction state after it: "I" idle, "T" in a transaction, "E" in a failed one.
+    status: string,
+}
+
+pub fn failure(e: SqlError, status: string) -> Reply {
+    Reply {
+        names: [],
+        tys: [],
+        rows: [],
+        has_rows: false,
+        tag: "",
+        error: [e],
+        notices: [],
+        status: status
+    }
+}
+
+pub fn done(tag: string, status: string) -> Reply {
+    Reply {
+        names: [],
+        tys: [],
+        rows: [],
+        has_rows: false,
+        tag: tag,
+        error: [],
+        notices: [],
+        status: status
+    }
+}

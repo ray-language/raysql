@@ -1,0 +1,438 @@
+//! The committed database and a transaction's private writes over it.
+//!
+//! A table keeps its rows by row id with the version (commit number) that last wrote each one,
+//! and hash indexes from a key to row ids. A transaction never touches them: its inserts,
+//! updates and deletes live in its own overlay until COMMIT checks and applies them. Index
+//! entries may be stale (a row id whose row no longer has that key); every reader re-checks
+//! the row, so removing an entry is an optimization, not a rule.
+
+from value import Value, Ty, SqlError, err, row_key, is_null;
+
+pub struct Column {
+    name: string,
+    ty: Ty,
+    not_null: bool,
+    /// The DEFAULT expression as SQL text ("" = none).
+    default_sql: string,
+    serial: bool,
+}
+
+pub struct Index {
+    name: string,
+    cols: [int],
+    unique: bool,
+    /// Made by PRIMARY KEY or UNIQUE in CREATE TABLE (dropped with the table, not by DROP INDEX).
+    constraint: bool,
+    map: Map<string, [int]>,
+}
+
+pub struct Row {
+    vals: [Value],
+    ver: int,
+}
+
+pub struct Table {
+    name: string,
+    /// Changes when the table is created again: a transaction that wrote the old one conflicts.
+    gen: int,
+    cols: [Column],
+    rows: Map<int, Row>,
+    next_id: int,
+    /// The next value of each serial column (by column position; 0 for the others).
+    serial_next: [int],
+    indexes: [Index],
+}
+
+pub struct Db {
+    tables: Map<string, Table>,
+    /// The number of the last commit.
+    version: int,
+    next_gen: int,
+}
+
+pub fn new_db() -> Db {
+    Db { tables: Map.new(), version: 0, next_gen: 1 }
+}
+
+/// A row as a transaction wrote it.
+pub struct TxRow {
+    vals: [Value],
+    deleted: bool,
+    /// The committed version it replaced (-1 when the transaction inserted it).
+    base_ver: int,
+}
+
+pub struct TxTable {
+    gen: int,
+    rows: Map<int, TxRow>,
+    /// Keys of the rows this transaction wrote, per index name.
+    index: Map<string, Map<string, [int]>>,
+}
+
+pub struct Txn {
+    /// The database version when the transaction began.
+    start: int,
+    explicit: bool,
+    failed: bool,
+    tables: Map<string, TxTable>,
+    writes: int,
+}
+
+pub fn new_txn(db: Db, explicit: bool) -> Txn {
+    Txn { start: db.version, explicit: explicit, failed: false, tables: Map.new(), writes: 0 }
+}
+
+pub fn table(db: Db, name: string) -> Result<Table, SqlError> {
+    match (db.tables.get(name)) {
+        Option.Some(t) => Result.Ok(t),
+        Option.None => err("42P01", "relation \"${name}\" does not exist"),
+    }
+}
+
+pub fn col_index(t: Table, name: string) -> Option<int> {
+    var i = 0;
+    for c in t.cols {
+        if (c.name == name) {
+            return Option.Some(i);
+        }
+        i = i + 1;
+    }
+    Option.None
+}
+
+pub fn index_key(ix: Index, vals: [Value]) -> string {
+    var part: [Value] = [];
+    for c in ix.cols {
+        part.push(vals[c]);
+    }
+    row_key(part)
+}
+
+// A key with a NULL in it is never a duplicate (and never found by `=`).
+pub fn key_has_null(ix: Index, vals: [Value]) -> bool {
+    for c in ix.cols {
+        if (is_null(vals[c])) {
+            return true;
+        }
+    }
+    false
+}
+
+fn tx_table(txn: Txn, t: Table) -> TxTable {
+    match (txn.tables.get(t.name)) {
+        Option.Some(x) => x,
+        Option.None => {
+            let x = TxTable { gen: t.gen, rows: Map.new(), index: Map.new() };
+            txn.tables.insert(t.name, x);
+            x
+        },
+    }
+}
+
+/// Every row of `t` as this transaction sees it: committed rows it did not touch, then its own.
+pub fn scan(txn: Txn, t: Table) -> [(int, [Value])] {
+    var out: [(int, [Value])] = [];
+    match (txn.tables.get(t.name)) {
+        Option.None => {
+            for (id, r) in t.rows {
+                out.push((id, r.vals));
+            }
+        },
+        Option.Some(tx) => {
+            for (id, r) in t.rows {
+                if (!tx.rows.contains_key(id)) {
+                    out.push((id, r.vals));
+                }
+            }
+            for (id, r) in tx.rows {
+                if (!r.deleted) {
+                    out.push((id, r.vals));
+                }
+            }
+        },
+    }
+    out
+}
+
+/// The row `id` as this transaction sees it.
+pub fn visible(txn: Txn, t: Table, id: int) -> Option<[Value]> {
+    match (txn.tables.get(t.name)) {
+        Option.Some(tx) => {
+            match (tx.rows.get(id)) {
+                Option.Some(r) => {
+                    return if (r.deleted) { Option.None } else { Option.Some(r.vals) };
+                },
+                Option.None => { },
+            }
+        },
+        Option.None => { },
+    }
+    match (t.rows.get(id)) {
+        Option.Some(r) => Option.Some(r.vals),
+        Option.None => Option.None,
+    }
+}
+
+/// The rows whose key in index `ix` is `key`, as this transaction sees them.
+pub fn probe(txn: Txn, t: Table, ix: Index, key: string) -> [(int, [Value])] {
+    var out: [(int, [Value])] = [];
+    let seen: Map<int, bool> = Map.new();
+    var ids: [int] = ix.map.get_or(key, []);
+    match (txn.tables.get(t.name)) {
+        Option.Some(tx) => {
+            match (tx.index.get(ix.name)) {
+                Option.Some(m) => {
+                    ids = ids + m.get_or(key, []);
+                },
+                Option.None => { },
+            }
+        },
+        Option.None => { },
+    }
+    for id in ids {
+        if (seen.contains_key(id)) {
+            continue;
+        }
+        seen.insert(id, true);
+        match (visible(txn, t, id)) {
+            Option.Some(vals) => {
+                if (index_key(ix, vals) == key) {
+                    out.push((id, vals));
+                }
+            },
+            Option.None => { },
+        }
+    }
+    out
+}
+
+/// Writes a row (insert or update) into the transaction.
+pub fn tx_put(txn: Txn, t: Table, id: int, vals: [Value]) {
+    let tx = tx_table(txn, t);
+    let base = match (tx.rows.get(id)) {
+        Option.Some(r) => r.base_ver,
+        Option.None => match (t.rows.get(id)) {
+            Option.Some(r) => r.ver,
+            Option.None => -1,
+        },
+    };
+    tx.rows.insert(id, TxRow { vals: vals, deleted: false, base_ver: base });
+    for ix in t.indexes {
+        if (key_has_null(ix, vals)) {
+            continue;
+        }
+        let m = match (tx.index.get(ix.name)) {
+            Option.Some(m) => m,
+            Option.None => {
+                let m: Map<string, [int]> = Map.new();
+                tx.index.insert(ix.name, m);
+                m
+            },
+        };
+        let k = index_key(ix, vals);
+        match (m.get(k)) {
+            Option.Some(ids) => ids.push(id),
+            Option.None => m.insert(k, [id]),
+        }
+    }
+    txn.writes = txn.writes + 1;
+}
+
+pub fn tx_delete(txn: Txn, t: Table, id: int) {
+    let tx = tx_table(txn, t);
+    match (tx.rows.get(id)) {
+        Option.Some(r) => {
+            if (r.base_ver < 0) {
+                // inserted by this transaction: it never existed for anyone else
+                tx.rows.remove(id);
+            } else {
+                tx.rows.insert(id, TxRow { vals: r.vals, deleted: true, base_ver: r.base_ver });
+            }
+        },
+        Option.None => {
+            let base = match (t.rows.get(id)) {
+                Option.Some(r) => r.ver,
+                Option.None => -1,
+            };
+            tx.rows.insert(id, TxRow { vals: [], deleted: true, base_ver: base });
+        },
+    }
+    txn.writes = txn.writes + 1;
+}
+
+/// The unique index a row `vals` (as row `id`) would violate, if any.
+pub fn unique_violation(txn: Txn, t: Table, id: int, vals: [Value]) -> Option<string> {
+    for ix in t.indexes {
+        if (!ix.unique || key_has_null(ix, vals)) {
+            continue;
+        }
+        for (other, _) in probe(txn, t, ix, index_key(ix, vals)) {
+            if (other != id) {
+                return Option.Some(ix.name);
+            }
+        }
+    }
+    Option.None
+}
+
+// ---- committing
+
+/// Checks a transaction against what committed since it began: a row it wrote that someone else
+/// wrote first, a table dropped or made again, a unique key someone else took.
+pub fn validate(db: Db, txn: Txn) -> Result<int, SqlError> {
+    if (db.version == txn.start) {
+        return Result.Ok(0);
+    }
+    for (name, tx) in txn.tables {
+        let t = match (db.tables.get(name)) {
+            Option.Some(t) => t,
+            Option.None => return serialization(),
+        };
+        if (t.gen != tx.gen) {
+            return serialization();
+        }
+        for (id, r) in tx.rows {
+            if (r.base_ver >= 0) {
+                match (t.rows.get(id)) {
+                    Option.Some(c) => {
+                        if (c.ver != r.base_ver) {
+                            return serialization();
+                        }
+                    },
+                    Option.None => return serialization(),
+                }
+            }
+            if (!r.deleted) {
+                match (unique_violation(txn, t, id, r.vals)) {
+                    Option.Some(ix) => {
+                        return err(
+                            "23505",
+                            "duplicate key value violates unique constraint \"${ix}\""
+                        );
+                    },
+                    Option.None => { },
+                }
+            }
+        }
+    }
+    Result.Ok(0)
+}
+
+fn serialization() -> Result<int, SqlError> {
+    err("40001", "could not serialize access due to concurrent update")
+}
+
+/// One change of a commit, in the order the log replays it.
+pub enum Change {
+    Put(string, int, [Value]),
+    Del(string, int),
+}
+
+/// Applies a validated transaction to the database and returns its changes.
+pub fn apply(db: Db, txn: Txn) -> [Change] {
+    var out: [Change] = [];
+    if (txn.writes == 0) {
+        return out;
+    }
+    db.version = db.version + 1;
+    for (name, tx) in txn.tables {
+        let t = match (db.tables.get(name)) {
+            Option.Some(t) => t,
+            Option.None => continue,
+        };
+        for (id, r) in tx.rows {
+            if (r.deleted) {
+                put_committed(t, id, [], true, db.version);
+                out.push(Change.Del(name, id));
+            } else {
+                put_committed(t, id, r.vals, false, db.version);
+                out.push(Change.Put(name, id, r.vals));
+            }
+        }
+    }
+    out
+}
+
+/// Writes a row straight into the committed table (commit, and replay of the log).
+pub fn put_committed(t: Table, id: int, vals: [Value], deleted: bool, ver: int) {
+    match (t.rows.get(id)) {
+        Option.Some(old) => {
+            for ix in t.indexes {
+                if (!key_has_null(ix, old.vals)) {
+                    remove_entry(ix, index_key(ix, old.vals), id);
+                }
+            }
+        },
+        Option.None => { },
+    }
+    if (deleted) {
+        t.rows.remove(id);
+        return;
+    }
+    t.rows.insert(id, Row { vals: vals, ver: ver });
+    for ix in t.indexes {
+        if (!key_has_null(ix, vals)) {
+            let k = index_key(ix, vals);
+            match (ix.map.get(k)) {
+                Option.Some(ids) => ids.push(id),
+                Option.None => ix.map.insert(k, [id]),
+            }
+        }
+    }
+    if (id >= t.next_id) {
+        t.next_id = id + 1;
+    }
+    var i = 0;
+    for c in t.cols {
+        if (c.serial) {
+            match (vals[i]) {
+                Value.Int(n) => {
+                    if (n >= t.serial_next[i]) {
+                        t.serial_next[i] = n + 1;
+                    }
+                },
+                _ => { },
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn remove_entry(ix: Index, k: string, id: int) {
+    match (ix.map.get(k)) {
+        Option.Some(ids) => {
+            if (ids.len() == 1) {
+                if (ids[0] == id) {
+                    ix.map.remove(k);
+                }
+            } else {
+                ix.map.insert(k, ids.filter(fn(x: int) -> bool { x != id }));
+            }
+        },
+        Option.None => { },
+    }
+}
+
+/// Builds an index over the committed rows (CREATE INDEX, and the table's own constraints).
+pub fn build_index(t: Table, ix: Index) -> Result<int, SqlError> {
+    for (id, r) in t.rows {
+        if (key_has_null(ix, r.vals)) {
+            continue;
+        }
+        let k = index_key(ix, r.vals);
+        match (ix.map.get(k)) {
+            Option.Some(ids) => {
+                if (ix.unique) {
+                    return err(
+                        "23505",
+                        "could not create unique index \"${ix.name}\": key is duplicated"
+                    );
+                }
+                ids.push(id);
+            },
+            Option.None => ix.map.insert(k, [id]),
+        }
+    }
+    t.indexes.push(ix);
+    Result.Ok(0)
+}

@@ -1,0 +1,655 @@
+//! The server: the directory lock, the engine, and one fiber per client connection speaking the
+//! PostgreSQL protocol (simple and extended query).
+
+import std/fs;
+import std/net;
+import std/crypto;
+import std/base64;
+import std/hex;
+from value import Value, Ty, SqlError, ty_oid;
+from ast import Stmt;
+from parser import parse_script, parse_one;
+from lexer import Tok, tokenize;
+from reply import Reply;
+import engine;
+from engine import Req, Desc;
+import pgwire;
+from pgwire import Conn, Fields, Verifier;
+from config import Config;
+
+pub struct Server {
+    listener: int,
+    port: int,
+    inbox: Channel<Req>,
+    lock: int,
+}
+
+/// Locks the data directory, recovers it, and starts accepting connections.
+pub fn start(cfg: Config) -> Result<Server, string> {
+    fs.mkdir(cfg.data)?;
+    let lock = fs.open("${cfg.data}/LOCK", "a")?;
+    if (!fs.try_lock(lock)?) {
+        close(lock);
+        return Result.Err("${cfg.data} is in use by another raysql");
+    }
+    let started = match (engine.start(cfg.data, cfg.checkpoint_bytes)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            close(lock);
+            return Result.Err(e);
+        },
+    };
+    for n in started.notes {
+        eprint("raysql: recovery: ${n}");
+    }
+    let listener = match (net.tcp_listen(cfg.host, cfg.port)) {
+        Result.Ok(l) => l,
+        Result.Err(e) => {
+            engine.stop(started.inbox);
+            close(lock);
+            return Result.Err("listen on ${cfg.host}:${cfg.port}: ${e}");
+        },
+    };
+    let inbox = started.inbox;
+    spawn(fn() {
+        accept_loop(listener, cfg, inbox);
+    });
+    Result.Ok(
+        Server { listener: listener, port: net.local_port(listener), inbox: inbox, lock: lock }
+    )
+}
+
+/// Stops accepting, lets the engine finish what is queued, closes the log and the lock.
+pub fn stop(s: Server) {
+    close(s.listener);
+    engine.stop(s.inbox);
+    fs.unlock(s.lock);
+    close(s.lock);
+}
+
+fn accept_loop(listener: int, cfg: Config, inbox: Channel<Req>) {
+    var next = 1;
+    while (true) {
+        match (net.tcp_accept(listener)) {
+            Result.Ok(h) => {
+                let sid = next;
+                next = next + 1;
+                spawn(fn() {
+                    let c = pgwire.new_conn(h);
+                    match (session(c, sid, cfg, inbox)) {
+                        Result.Ok(_) => { },
+                        Result.Err(e) => {
+                            if (e != "eof") {
+                                eprint("raysql: session ${sid}: ${e}");
+                            }
+                        },
+                    }
+                    send(inbox, Req.Close(sid));
+                    close(h);
+                });
+            },
+            Result.Err(_) => return,
+        }
+    }
+}
+
+// ---- startup and authentication
+
+// The startup packet's parameters, after any SSL/GSS negotiation.
+fn startup(c: Conn, cfg: Config) -> Result<Map<string, string>, string> {
+    while (true) {
+        let (code, body) = pgwire.read_startup(c)?;
+        if (code == pgwire.SSL_REQUEST) {
+            if (cfg.tls_cert != "" && cfg.tls_key != "") {
+                net.socket_write_bytes(c.h, "S".to_bytes())?;
+                c.h = net.tls_accept(c.h, cfg.tls_cert, cfg.tls_key)?;
+            } else {
+                net.socket_write_bytes(c.h, "N".to_bytes())?;
+            }
+            continue;
+        }
+        if (code == pgwire.GSS_REQUEST) {
+            net.socket_write_bytes(c.h, "N".to_bytes())?;
+            continue;
+        }
+        if (code == pgwire.CANCEL_REQUEST) {
+            // statements are not cancellable: the request is read and the connection closed
+            return Result.Err("eof");
+        }
+        if ((code >> 16) != 3) {
+            pgwire.error(
+                c,
+                "FATAL",
+                "0A000",
+                "unsupported frontend protocol ${code >> 16}.${code & 0xFFFF}"
+            );
+            pgwire.flush(c)?;
+            return Result.Err("eof");
+        }
+        let f = pgwire.fields(body);
+        let params: Map<string, string> = Map.new();
+        var unsupported: [string] = [];
+        while (true) {
+            let k = pgwire.cstr(f);
+            if (k == "" || f.bad) {
+                break;
+            }
+            let v = pgwire.cstr(f);
+            if (k.starts_with("_pq_.")) {
+                unsupported.push(k);
+            } else {
+                params.insert(k, v);
+            }
+        }
+        // a newer minor version (3.2) or protocol options: say what this server speaks
+        if ((code & 0xFFFF) != 0 || unsupported.len() > 0) {
+            pgwire.negotiate_version(c, unsupported);
+        }
+        return Result.Ok(params);
+    }
+}
+
+fn fatal(c: Conn, code: string, msg: string) -> Result<int, string> {
+    pgwire.error(c, "FATAL", code, msg);
+    pgwire.flush(c)?;
+    Result.Err("eof")
+}
+
+// SCRAM-SHA-256: client-first, server-first, client-final, server-final.
+fn authenticate(c: Conn, user: string, cfg: Config) -> Result<int, string> {
+    if (cfg.trust) {
+        return Result.Ok(0);
+    }
+    pgwire.auth(c, 10, pgwire.sasl_mechanisms());
+    pgwire.flush(c)?;
+    // an unknown user still goes through the exchange, against a verifier nobody can match
+    let known = cfg.users.get(user);
+    let v = match (known) {
+        Option.Some(v) => v,
+        Option.None => pgwire.make_verifier(hex.hex_encode(crypto.random_bytes(16)), crypto.random_bytes(16), 4096),
+    };
+    let (k1, first) = pgwire.read_message(c)?;
+    if (k1 != char_code('p')) {
+        return fatal(c, "08P01", "expected a SASL response");
+    }
+    let f = pgwire.fields(first);
+    let mech = pgwire.cstr(f);
+    if (mech != "SCRAM-SHA-256") {
+        return fatal(c, "28000", "SASL mechanism ${mech} is not supported");
+    }
+    let n = pgwire.int32(f);
+    let client_first = from_utf8(pgwire.take(f, n)).unwrap_or("");
+    if (f.bad || !(client_first.starts_with("n,") || client_first.starts_with("y,"))) {
+        return fatal(c, "28000", "channel binding is not supported");
+    }
+    // gs2 header "n,," then the bare message "n=user,r=nonce"
+    let bare_at = match (client_first.substring(2, client_first.len()).index_of(",")) {
+        Option.Some(i) => i + 3,
+        Option.None => return fatal(c, "08P01", "malformed SCRAM message"),
+    };
+    let client_bare = client_first.substring(bare_at, client_first.len());
+    let attrs = pgwire.scram_attrs(client_bare);
+    let cnonce = attrs.get_or("r", "");
+    if (cnonce == "") {
+        return fatal(c, "08P01", "malformed SCRAM message");
+    }
+    let nonce = cnonce + hex.hex_encode(crypto.random_bytes(18));
+    let server_first = "r=${nonce},s=${base64.base64(v.salt)},i=${v.iterations}";
+    pgwire.auth(c, 11, server_first.to_bytes());
+    pgwire.flush(c)?;
+    let (k2, fin) = pgwire.read_message(c)?;
+    if (k2 != char_code('p')) {
+        return fatal(c, "08P01", "expected a SASL response");
+    }
+    let client_final = from_utf8(fin).unwrap_or("");
+    let proof_at = match (client_final.last_index_of(",p=")) {
+        Option.Some(i) => i,
+        Option.None => return fatal(c, "08P01", "malformed SCRAM message"),
+    };
+    let without_proof = client_final.substring(0, proof_at);
+    let fattrs = pgwire.scram_attrs(client_final);
+    if (fattrs.get_or("r", "") != nonce) {
+        return fatal(c, "28P01", "password authentication failed for user \"${user}\"");
+    }
+    let auth_message = client_bare + "," + server_first + "," + without_proof;
+    match (pgwire.scram_check(v, auth_message, fattrs.get_or("p", ""))) {
+        Option.Some(sig) => {
+            if (known.is_none()) {
+                return fatal(c, "28P01", "password authentication failed for user \"${user}\"");
+            }
+            pgwire.auth(c, 12, "v=${sig}".to_bytes());
+            Result.Ok(0)
+        },
+        Option.None => fatal(c, "28P01", "password authentication failed for user \"${user}\""),
+    }
+}
+
+// ---- the session
+
+struct Prepared {
+    stmt: Stmt,
+    nparams: int,
+    oids: [int],
+}
+
+struct Portal {
+    stmt: Stmt,
+    params: [Value],
+    /// Rows of an Execute that stopped at its row limit, to send on the next Execute.
+    rest: [[Value]],
+    rest_tag: string,
+    started: bool,
+}
+
+struct Session {
+    id: int,
+    inbox: Channel<Req>,
+    status: string,
+    prepared: Map<string, Prepared>,
+    portals: Map<string, Portal>,
+    /// After an error in the extended protocol, messages are skipped until Sync.
+    skipping: bool,
+}
+
+fn session(c: Conn, sid: int, cfg: Config, inbox: Channel<Req>) -> Result<int, string> {
+    let params = startup(c, cfg)?;
+    let user = params.get_or("user", "");
+    if (user == "") {
+        return fatal(c, "28000", "no PostgreSQL user name specified in startup packet");
+    }
+    authenticate(c, user, cfg)?;
+    pgwire.auth(c, 0, bytes_of([]));
+    for (k, v) in [
+        ("server_version", "16.0 (raysql 0.1.0)"),
+        ("server_encoding", "UTF8"),
+        ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("IntervalStyle", "postgres"),
+        ("TimeZone", "UTC"),
+        ("integer_datetimes", "on"),
+        ("standard_conforming_strings", "on"),
+        ("is_superuser", "off"),
+        ("session_authorization", user),
+        ("application_name", params.get_or("application_name", ""))
+    ] {
+        pgwire.parameter_status(c, k, v);
+    }
+    pgwire.backend_key(c, sid, crypto.random_bytes(4)[0]);
+    pgwire.ready(c, "I");
+    pgwire.flush(c)?;
+    let s = Session {
+        id: sid,
+        inbox: inbox,
+        status: "I",
+        prepared: Map.new(),
+        portals: Map.new(),
+        skipping: false
+    };
+    while (true) {
+        let (kind, body) = pgwire.read_message(c)?;
+        let k = char_from_code(kind).unwrap_or('?');
+        if (k == 'X') {
+            return Result.Ok(0);
+        }
+        if (k == 'Q') {
+            simple_query(
+                c,
+                s,
+                from_utf8(body.sub_bytes(0, if (body.len() > 0) { body.len() - 1 } else { 0 })).unwrap_or(
+                    ""
+                )
+            );
+            pgwire.ready(c, s.status);
+            pgwire.flush(c)?;
+            continue;
+        }
+        if (k == 'S') {
+            s.skipping = false;
+            s.portals.remove("");
+            pgwire.ready(c, s.status);
+            pgwire.flush(c)?;
+            continue;
+        }
+        if (k == 'H') {
+            pgwire.flush(c)?;
+            continue;
+        }
+        if (s.skipping) {
+            continue;
+        }
+        let r = match (k) {
+            'P' => parse_msg(c, s, body),
+            'B' => bind_msg(c, s, body),
+            'D' => describe_msg(c, s, body),
+            'E' => execute_msg(c, s, body),
+            'C' => close_msg(c, s, body),
+            _ => Result.Err(
+                SqlError { code: "08P01", message: "unsupported message type '${to_string(k)}'" }
+            ),
+        };
+        match (r) {
+            Result.Ok(_) => { },
+            Result.Err(e) => {
+                pgwire.error(c, "ERROR", e.code, e.message);
+                s.skipping = true;
+            },
+        }
+        // a big result goes out before the next message arrives
+        if (pgwire.pending(c) > 256 * 1024) {
+            pgwire.flush(c)?;
+        }
+    }
+}
+
+fn run(s: Session, stmt: Stmt, params: [Value]) -> Reply {
+    let reply: Channel<Reply> = Channel.bounded(1);
+    send(s.inbox, Req.Run(s.id, stmt, params, reply));
+    let r = recv(reply).unwrap_or(
+        Reply {
+            names: [],
+            tys: [],
+            rows: [],
+            has_rows: false,
+            tag: "",
+            error: [SqlError { code: "57P01", message: "the engine stopped" }],
+            notices: [],
+            status: "I"
+        }
+    );
+    s.status = r.status;
+    r
+}
+
+fn notices(c: Conn, r: Reply) {
+    for n in r.notices {
+        let severity = if (n.starts_with("there is")) { "WARNING" } else { "NOTICE" };
+        pgwire.error(c, severity, if (severity == "WARNING") { "25001" } else { "00000" }, n);
+    }
+}
+
+fn simple_query(c: Conn, s: Session, sql: string) {
+    let stmts = match (parse_script(sql)) {
+        Result.Ok(x) => x,
+        Result.Err(e) => {
+            pgwire.error(c, "ERROR", e.code, e.message);
+            if (s.status == "T") {
+                // PostgreSQL fails the open transaction on any error, a syntax error included
+                send(s.inbox, Req.Fail(s.id));
+                s.status = "E";
+            }
+            return;
+        },
+    };
+    if (stmts.len() == 0) {
+        pgwire.empty('I', c);
+        return;
+    }
+    for stmt in stmts {
+        let r = run(s, stmt, []);
+        notices(c, r);
+        if (r.error.len() > 0) {
+            pgwire.error(c, "ERROR", r.error[0].code, r.error[0].message);
+            return;
+        }
+        if (r.has_rows) {
+            pgwire.row_description(c, r.names, r.tys);
+            for row in r.rows {
+                pgwire.data_row(c, row);
+            }
+        }
+        pgwire.command_complete(c, r.tag);
+        if (pgwire.pending(c) > 256 * 1024) {
+            pgwire.flush(c);
+        }
+    }
+}
+
+fn max_param(sql: string) -> int {
+    var m = 0;
+    match (tokenize(sql)) {
+        Result.Ok(toks) => {
+            for t in toks {
+                match (t.tok) {
+                    Tok.Param(n) => {
+                        if (n > m) {
+                            m = n;
+                        }
+                    },
+                    _ => { },
+                }
+            }
+        },
+        Result.Err(_) => { },
+    }
+    m
+}
+
+fn proto_err<T>(msg: string) -> Result<T, SqlError> {
+    Result.Err(SqlError { code: "08P01", message: msg })
+}
+
+fn parse_msg(c: Conn, s: Session, body: bytes) -> Result<int, SqlError> {
+    let f = pgwire.fields(body);
+    let name = pgwire.cstr(f);
+    let sql = pgwire.cstr(f);
+    let n = pgwire.int16(f);
+    var oids: [int] = [];
+    for _ in 0..n {
+        oids.push(pgwire.int32(f));
+    }
+    if (f.bad) {
+        return proto_err("malformed Parse message");
+    }
+    if (name != "" && s.prepared.contains_key(name)) {
+        return Result.Err(
+            SqlError { code: "42P05", message: "prepared statement \"${name}\" already exists" }
+        );
+    }
+    let stmt = parse_one(sql)?;
+    let count = max_param(sql);
+    let total = if (count > oids.len()) { count } else { oids.len() };
+    while (oids.len() < total) {
+        oids.push(0);
+    }
+    s.prepared.insert(name, Prepared { stmt: stmt, nparams: total, oids: oids });
+    pgwire.empty('1', c);
+    Result.Ok(0)
+}
+
+fn bind_msg(c: Conn, s: Session, body: bytes) -> Result<int, SqlError> {
+    let f = pgwire.fields(body);
+    let portal = pgwire.cstr(f);
+    let name = pgwire.cstr(f);
+    let nf = pgwire.int16(f);
+    var formats: [int] = [];
+    for _ in 0..nf {
+        formats.push(pgwire.int16(f));
+    }
+    let np = pgwire.int16(f);
+    var raw: [Option<bytes>] = [];
+    for _ in 0..np {
+        let len = pgwire.int32(f);
+        raw.push(if (len < 0) { Option.None } else { Option.Some(pgwire.take(f, len)) });
+    }
+    let nr = pgwire.int16(f);
+    for _ in 0..nr {
+        if (pgwire.int16(f) != 0) {
+            return Result.Err(
+                SqlError { code: "0A000", message: "binary result format is not supported" }
+            );
+        }
+    }
+    if (f.bad) {
+        return proto_err("malformed Bind message");
+    }
+    for x in formats {
+        if (x != 0) {
+            return Result.Err(
+                SqlError { code: "0A000", message: "binary parameter format is not supported" }
+            );
+        }
+    }
+    let p = match (s.prepared.get(name)) {
+        Option.Some(p) => p,
+        Option.None => {
+            return Result.Err(
+                SqlError { code: "26000", message: "prepared statement \"${name}\" does not exist" }
+            );
+        },
+    };
+    if (np != p.nparams) {
+        return proto_err(
+            "bind message supplies ${np} parameters, but prepared statement \"${name}\" requires ${p.nparams}"
+        );
+    }
+    var params: [Value] = [];
+    for r in raw {
+        match (r) {
+            Option.Some(b) => {
+                match (from_utf8(b)) {
+                    Result.Ok(t) => params.push(Value.Text(t)),
+                    Result.Err(_) => {
+                        return Result.Err(
+                            SqlError {
+                                code: "22021",
+                                message: "invalid byte sequence for encoding \"UTF8\""
+                            }
+                        );
+                    },
+                }
+            },
+            Option.None => params.push(Value.Null),
+        }
+    }
+    if (portal != "" && s.portals.contains_key(portal)) {
+        return Result.Err(
+            SqlError { code: "42P03", message: "cursor \"${portal}\" already exists" }
+        );
+    }
+    s.portals.insert(
+        portal,
+        Portal { stmt: p.stmt, params: params, rest: [], rest_tag: "", started: false }
+    );
+    pgwire.empty('2', c);
+    Result.Ok(0)
+}
+
+fn describe_stmt(s: Session, stmt: Stmt) -> Desc {
+    let reply: Channel<Desc> = Channel.bounded(1);
+    send(s.inbox, Req.Describe(s.id, stmt, reply));
+    recv(reply).unwrap_or(Desc { names: [], tys: [], has_rows: false, error: [] })
+}
+
+fn describe_msg(c: Conn, s: Session, body: bytes) -> Result<int, SqlError> {
+    let f = pgwire.fields(body);
+    let what = pgwire.byte(f);
+    let name = pgwire.cstr(f);
+    if (f.bad) {
+        return proto_err("malformed Describe message");
+    }
+    let stmt = if (what == char_code('S')) {
+        match (s.prepared.get(name)) {
+            Option.Some(p) => {
+                // untyped parameters are described as text: their values arrive as text anyway
+                pgwire.parameter_description(c, p.oids.map(fn(o: int) -> int {
+                    if (o == 0) { 25 } else { o }
+                }));
+                p.stmt
+            },
+            Option.None => {
+                return Result.Err(
+                    SqlError {
+                        code: "26000",
+                        message: "prepared statement \"${name}\" does not exist"
+                    }
+                );
+            },
+        }
+    } else {
+        match (s.portals.get(name)) {
+            Option.Some(p) => p.stmt,
+            Option.None => {
+                return Result.Err(
+                    SqlError { code: "34000", message: "portal \"${name}\" does not exist" }
+                );
+            },
+        }
+    };
+    let d = describe_stmt(s, stmt);
+    if (d.error.len() > 0) {
+        return Result.Err(d.error[0]);
+    }
+    if (d.has_rows) {
+        pgwire.row_description(c, d.names, d.tys);
+    } else {
+        pgwire.empty('n', c);
+    }
+    Result.Ok(0)
+}
+
+fn execute_msg(c: Conn, s: Session, body: bytes) -> Result<int, SqlError> {
+    let f = pgwire.fields(body);
+    let name = pgwire.cstr(f);
+    let max_rows = pgwire.int32(f);
+    if (f.bad) {
+        return proto_err("malformed Execute message");
+    }
+    let p = match (s.portals.get(name)) {
+        Option.Some(p) => p,
+        Option.None => {
+            return Result.Err(
+                SqlError { code: "34000", message: "portal \"${name}\" does not exist" }
+            );
+        },
+    };
+    var rows: [[Value]] = [];
+    var tag = "";
+    if (!p.started) {
+        let r = run(s, p.stmt, p.params);
+        notices(c, r);
+        if (r.error.len() > 0) {
+            return Result.Err(r.error[0]);
+        }
+        p.started = true;
+        match (p.stmt) {
+            Stmt.Empty => {
+                pgwire.empty('I', c);
+                return Result.Ok(0);
+            },
+            _ => { },
+        }
+        rows = r.rows;
+        tag = r.tag;
+    } else {
+        rows = p.rest;
+        tag = p.rest_tag;
+    }
+    if (max_rows > 0 && rows.len() > max_rows) {
+        for i in 0..max_rows {
+            pgwire.data_row(c, rows[i]);
+        }
+        p.rest = rows.slice(max_rows, rows.len());
+        p.rest_tag = tag;
+        pgwire.empty('s', c);
+        return Result.Ok(0);
+    }
+    for row in rows {
+        pgwire.data_row(c, row);
+    }
+    p.rest = [];
+    pgwire.command_complete(c, tag);
+    Result.Ok(0)
+}
+
+fn close_msg(c: Conn, s: Session, body: bytes) -> Result<int, SqlError> {
+    let f = pgwire.fields(body);
+    let what = pgwire.byte(f);
+    let name = pgwire.cstr(f);
+    if (what == char_code('S')) {
+        s.prepared.remove(name);
+    } else {
+        s.portals.remove(name);
+    }
+    pgwire.empty('3', c);
+    Result.Ok(0)
+}

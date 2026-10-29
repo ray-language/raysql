@@ -1,0 +1,1382 @@
+//! Recursive descent over the tokens. `parse_script` splits a simple-query string into its
+//! statements.
+
+from value import Value, Ty, SqlError, err, parse_ty;
+from lexer import Tok, Token, tokenize;
+from ast import
+    Expr,
+    SelItem,
+    FromItem,
+    OrderItem,
+    Select,
+    ColumnDef,
+    CreateTable,
+    CreateIndex,
+    Insert,
+    Assign,
+    Update,
+    Delete,
+    Stmt;
+
+struct Parser {
+    toks: [Token],
+    pos: int,
+}
+
+// Words that end an expression or cannot be a bare alias.
+const RESERVED: [string] = [
+    "select",
+    "from",
+    "where",
+    "group",
+    "having",
+    "order",
+    "limit",
+    "offset",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "cross",
+    "on",
+    "and",
+    "or",
+    "not",
+    "as",
+    "union",
+    "except",
+    "intersect",
+    "returning",
+    "values",
+    "set",
+    "into",
+    "is",
+    "in",
+    "like",
+    "ilike",
+    "between",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "asc",
+    "desc",
+    "nulls",
+    "by",
+    "distinct",
+    "all",
+    "null",
+    "true",
+    "false",
+    "outer",
+    "using",
+    "natural",
+    "default",
+    "do",
+    "conflict",
+    "window",
+    "fetch"
+];
+
+/// Parses every statement of a script (separated by `;`).
+pub fn parse_script(src: string) -> Result<[Stmt], SqlError> {
+    let p = Parser { toks: tokenize(src)?, pos: 0 };
+    var out: [Stmt] = [];
+    while (true) {
+        while (eat_op(p, ";")) { }
+        if (at_end(p)) {
+            break;
+        }
+        out.push(statement(p)?);
+        if (!at_end(p) && !eat_op(p, ";")) {
+            return near(p);
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Parses exactly one statement (the extended protocol's Parse message).
+pub fn parse_one(src: string) -> Result<Stmt, SqlError> {
+    let all = parse_script(src)?;
+    if (all.len() == 0) {
+        return Result.Ok(Stmt.Empty);
+    }
+    if (all.len() > 1) {
+        return err("42601", "cannot insert multiple commands into a prepared statement");
+    }
+    Result.Ok(all[0])
+}
+
+/// Parses one expression (DEFAULT clauses kept as text in the catalog).
+pub fn parse_expr_text(src: string) -> Result<Expr, SqlError> {
+    let p = Parser { toks: tokenize(src)?, pos: 0 };
+    let e = expr(p)?;
+    if (!at_end(p)) {
+        return near(p);
+    }
+    Result.Ok(e)
+}
+
+// ---- token helpers
+
+fn peek(p: Parser) -> Tok {
+    p.toks[p.pos].tok
+}
+
+fn peek_at(p: Parser, k: int) -> Tok {
+    let i = p.pos + k;
+    if (i < p.toks.len()) {
+        p.toks[i].tok
+    } else {
+        Tok.End
+    }
+}
+
+fn at_end(p: Parser) -> bool {
+    match (peek(p)) {
+        Tok.End => true,
+        _ => false,
+    }
+}
+
+fn advance(p: Parser) {
+    if (p.pos < p.toks.len() - 1) {
+        p.pos = p.pos + 1;
+    }
+}
+
+fn is_word(p: Parser, w: string) -> bool {
+    match (peek(p)) {
+        Tok.Word(x) => x == w,
+        _ => false,
+    }
+}
+
+fn is_word_at(p: Parser, k: int, w: string) -> bool {
+    match (peek_at(p, k)) {
+        Tok.Word(x) => x == w,
+        _ => false,
+    }
+}
+
+fn eat_word(p: Parser, w: string) -> bool {
+    if (is_word(p, w)) {
+        advance(p);
+        true
+    } else {
+        false
+    }
+}
+
+fn is_op(p: Parser, o: string) -> bool {
+    match (peek(p)) {
+        Tok.Op(x) => x == o,
+        _ => false,
+    }
+}
+
+fn eat_op(p: Parser, o: string) -> bool {
+    if (is_op(p, o)) {
+        advance(p);
+        true
+    } else {
+        false
+    }
+}
+
+fn tok_text(t: Tok) -> string {
+    match (t) {
+        Tok.Word(w) => w,
+        Tok.Quoted(w) => w,
+        Tok.Str(s) => s,
+        Tok.Num(n) => n,
+        Tok.Param(n) => "$${n}",
+        Tok.Op(o) => o,
+        Tok.End => "",
+    }
+}
+
+fn near<T>(p: Parser) -> Result<T, SqlError> {
+    match (peek(p)) {
+        Tok.End => err("42601", "syntax error at end of input"),
+        t => err("42601", "syntax error at or near \"${tok_text(t)}\""),
+    }
+}
+
+fn expect_word(p: Parser, w: string) -> Result<int, SqlError> {
+    if (eat_word(p, w)) {
+        Result.Ok(0)
+    } else {
+        near(p)
+    }
+}
+
+fn expect_op(p: Parser, o: string) -> Result<int, SqlError> {
+    if (eat_op(p, o)) {
+        Result.Ok(0)
+    } else {
+        near(p)
+    }
+}
+
+/// An identifier: a word that is not reserved, or a quoted name.
+fn ident(p: Parser) -> Result<string, SqlError> {
+    match (peek(p)) {
+        Tok.Word(w) => {
+            if (RESERVED.contains(w)) {
+                return near(p);
+            }
+            advance(p);
+            Result.Ok(w)
+        },
+        Tok.Quoted(w) => {
+            advance(p);
+            Result.Ok(w)
+        },
+        _ => near(p),
+    }
+}
+
+// Any word, reserved or not (a column name after a dot, a function name).
+fn any_name(p: Parser) -> Result<string, SqlError> {
+    match (peek(p)) {
+        Tok.Word(w) => {
+            advance(p);
+            Result.Ok(w)
+        },
+        Tok.Quoted(w) => {
+            advance(p);
+            Result.Ok(w)
+        },
+        _ => near(p),
+    }
+}
+
+// `public.t` names the same table as `t`: there is one schema.
+fn table_name(p: Parser) -> Result<string, SqlError> {
+    let first = ident(p)?;
+    if (eat_op(p, ".")) {
+        let second = any_name(p)?;
+        if (first != "public") {
+            return err("3F000", "schema \"${first}\" does not exist");
+        }
+        return Result.Ok(second);
+    }
+    Result.Ok(first)
+}
+
+// ---- statements
+
+fn statement(p: Parser) -> Result<Stmt, SqlError> {
+    if (is_word(p, "select") || is_op(p, "(") || is_word(p, "values")) {
+        return Result.Ok(Stmt.Select(select_stmt(p)?));
+    }
+    if (eat_word(p, "insert")) {
+        return insert(p);
+    }
+    if (eat_word(p, "update")) {
+        return update(p);
+    }
+    if (eat_word(p, "delete")) {
+        return delete(p);
+    }
+    if (eat_word(p, "create")) {
+        return create(p);
+    }
+    if (eat_word(p, "drop")) {
+        return drop(p);
+    }
+    if (eat_word(p, "begin") || eat_word(p, "start")) {
+        eat_word(p, "transaction");
+        eat_word(p, "work");
+        skip_txn_modes(p);
+        return Result.Ok(Stmt.Begin);
+    }
+    if (eat_word(p, "commit") || eat_word(p, "end")) {
+        eat_word(p, "transaction");
+        eat_word(p, "work");
+        return Result.Ok(Stmt.Commit);
+    }
+    if (eat_word(p, "rollback") || eat_word(p, "abort")) {
+        eat_word(p, "transaction");
+        eat_word(p, "work");
+        return Result.Ok(Stmt.Rollback);
+    }
+    if (eat_word(p, "set")) {
+        return set_stmt(p);
+    }
+    if (eat_word(p, "show")) {
+        var name = any_name(p)?;
+        while (eat_op(p, ".")) {
+            name = name + "." + any_name(p)?;
+        }
+        return Result.Ok(Stmt.Show(name));
+    }
+    if (eat_word(p, "explain")) {
+        return Result.Ok(Stmt.Explain(select_stmt(p)?));
+    }
+    near(p)
+}
+
+// ISOLATION LEVEL …, READ WRITE, …: one level is all there is.
+fn skip_txn_modes(p: Parser) {
+    while (true) {
+        match (peek(p)) {
+            Tok.Word(w) => {
+                if ([
+                    "isolation",
+                    "level",
+                    "read",
+                    "write",
+                    "only",
+                    "committed",
+                    "uncommitted",
+                    "repeatable",
+                    "serializable",
+                    "deferrable"
+                ].contains(
+                    w
+                )) {
+                    advance(p);
+                } else {
+                    break;
+                }
+            },
+            Tok.Op(o) => {
+                if (o == ",") {
+                    advance(p);
+                } else {
+                    break;
+                }
+            },
+            _ => break,
+        }
+    }
+}
+
+fn set_stmt(p: Parser) -> Result<Stmt, SqlError> {
+    eat_word(p, "session");
+    eat_word(p, "local");
+    if (eat_word(p, "transaction")) {
+        skip_txn_modes(p);
+        return Result.Ok(Stmt.Set("transaction", ""));
+    }
+    var name = any_name(p)?;
+    while (eat_op(p, ".")) {
+        name = name + "." + any_name(p)?;
+    }
+    if (!eat_op(p, "=") && !eat_word(p, "to")) {
+        return near(p);
+    }
+    var parts: [string] = [];
+    while (!at_end(p) && !is_op(p, ";")) {
+        parts.push(tok_text(peek(p)));
+        advance(p);
+    }
+    Result.Ok(Stmt.Set(name, join(parts, " ")))
+}
+
+fn create(p: Parser) -> Result<Stmt, SqlError> {
+    let unique = eat_word(p, "unique");
+    if (eat_word(p, "index")) {
+        let ine = if_not_exists(p)?;
+        let name = ident(p)?;
+        expect_word(p, "on")?;
+        let table = table_name(p)?;
+        expect_op(p, "(")?;
+        var cols: [string] = [ident(p)?];
+        eat_word(p, "asc");
+        eat_word(p, "desc");
+        while (eat_op(p, ",")) {
+            cols.push(ident(p)?);
+            eat_word(p, "asc");
+            eat_word(p, "desc");
+        }
+        expect_op(p, ")")?;
+        return Result.Ok(
+            Stmt.CreateIndex(
+                CreateIndex {
+                    name: name,
+                    table: table,
+                    columns: cols,
+                    unique: unique,
+                    if_not_exists: ine
+                }
+            )
+        );
+    }
+    if (unique) {
+        return near(p);
+    }
+    expect_word(p, "table")?;
+    let ine = if_not_exists(p)?;
+    let name = table_name(p)?;
+    expect_op(p, "(")?;
+    var cols: [ColumnDef] = [];
+    var pk: [string] = [];
+    var uniques: [string] = [];
+    while (true) {
+        if (eat_word(p, "primary")) {
+            expect_word(p, "key")?;
+            expect_op(p, "(")?;
+            pk.push(ident(p)?);
+            if (is_op(p, ",")) {
+                return err("0A000", "composite primary keys are not supported");
+            }
+            expect_op(p, ")")?;
+        } else if (eat_word(p, "unique")) {
+            expect_op(p, "(")?;
+            uniques.push(ident(p)?);
+            if (is_op(p, ",")) {
+                return err("0A000", "composite unique constraints are not supported");
+            }
+            expect_op(p, ")")?;
+        } else {
+            cols.push(column_def(p)?);
+        }
+        if (!eat_op(p, ",")) {
+            break;
+        }
+    }
+    expect_op(p, ")")?;
+    for k in pk {
+        var found = false;
+        for c in cols {
+            if (c.name == k) {
+                c.primary = true;
+                c.not_null = true;
+                found = true;
+            }
+        }
+        if (!found) {
+            return err("42703", "column \"${k}\" named in key does not exist");
+        }
+    }
+    for k in uniques {
+        var found = false;
+        for c in cols {
+            if (c.name == k) {
+                c.unique = true;
+                found = true;
+            }
+        }
+        if (!found) {
+            return err("42703", "column \"${k}\" named in key does not exist");
+        }
+    }
+    Result.Ok(Stmt.CreateTable(CreateTable { name: name, if_not_exists: ine, columns: cols }))
+}
+
+fn if_not_exists(p: Parser) -> Result<bool, SqlError> {
+    if (eat_word(p, "if")) {
+        expect_word(p, "not")?;
+        expect_word(p, "exists")?;
+        return Result.Ok(true);
+    }
+    Result.Ok(false)
+}
+
+fn column_def(p: Parser) -> Result<ColumnDef, SqlError> {
+    let name = ident(p)?;
+    let tname = any_name(p)?;
+    var ty = match (parse_ty(tname)) {
+        Option.Some(t) => t,
+        Option.None => {
+            if (tname == "double") {
+                Ty.Real
+            } else if (tname == "character") {
+                Ty.Text
+            } else {
+                return err("42704", "type \"${tname}\" does not exist");
+            }
+        },
+    };
+    if (tname == "double") {
+        expect_word(p, "precision")?;
+    }
+    if (tname == "character") {
+        eat_word(p, "varying");
+    }
+    // varchar(20), numeric(10, 2): the size is accepted and not enforced
+    if (eat_op(p, "(")) {
+        while (!eat_op(p, ")")) {
+            if (at_end(p)) {
+                return near(p);
+            }
+            advance(p);
+        }
+    }
+    var c = ColumnDef {
+        name: name,
+        ty: ty,
+        not_null: false,
+        primary: false,
+        unique: false,
+        default: [],
+        serial: tname == "serial" || tname == "bigserial"
+    };
+    while (true) {
+        if (eat_word(p, "primary")) {
+            expect_word(p, "key")?;
+            c.primary = true;
+            c.not_null = true;
+        } else if (eat_word(p, "not")) {
+            expect_word(p, "null")?;
+            c.not_null = true;
+        } else if (eat_word(p, "null")) {
+            c.not_null = false;
+        } else if (eat_word(p, "unique")) {
+            c.unique = true;
+        } else if (eat_word(p, "default")) {
+            c.default = [unary_level(p)?];
+        } else if (eat_word(p, "generated")) {
+            // GENERATED ALWAYS|BY DEFAULT AS IDENTITY
+            if (!eat_word(p, "always")) {
+                expect_word(p, "by")?;
+                expect_word(p, "default")?;
+            }
+            expect_word(p, "as")?;
+            expect_word(p, "identity")?;
+            c.serial = true;
+            c.not_null = true;
+        } else if (eat_word(p, "references") || eat_word(p, "check")) {
+            return err("0A000", "foreign keys and CHECK constraints are not supported");
+        } else {
+            break;
+        }
+    }
+    if (c.serial) {
+        c.not_null = true;
+    }
+    Result.Ok(c)
+}
+
+fn drop(p: Parser) -> Result<Stmt, SqlError> {
+    let is_index = eat_word(p, "index");
+    if (!is_index) {
+        expect_word(p, "table")?;
+    }
+    var if_exists = false;
+    if (eat_word(p, "if")) {
+        expect_word(p, "exists")?;
+        if_exists = true;
+    }
+    let name = table_name(p)?;
+    if (is_index) {
+        Result.Ok(Stmt.DropIndex(name, if_exists))
+    } else {
+        Result.Ok(Stmt.DropTable(name, if_exists))
+    }
+}
+
+fn insert(p: Parser) -> Result<Stmt, SqlError> {
+    expect_word(p, "into")?;
+    let table = table_name(p)?;
+    if (eat_word(p, "as")) {
+        ident(p)?;
+    }
+    var cols: [string] = [];
+    if (is_op(p, "(") && !is_word_at(p, 1, "select")) {
+        advance(p);
+        cols.push(ident(p)?);
+        while (eat_op(p, ",")) {
+            cols.push(ident(p)?);
+        }
+        expect_op(p, ")")?;
+    }
+    var rows: [[Expr]] = [];
+    var query: [Select] = [];
+    if (eat_word(p, "default")) {
+        expect_word(p, "values")?;
+        rows.push([]);
+    } else if (eat_word(p, "values")) {
+        while (true) {
+            expect_op(p, "(")?;
+            var row: [Expr] = [];
+            while (true) {
+                if (eat_word(p, "default")) {
+                    row.push(Expr.Func("__default", [], false, false));
+                } else {
+                    row.push(expr(p)?);
+                }
+                if (!eat_op(p, ",")) {
+                    break;
+                }
+            }
+            expect_op(p, ")")?;
+            rows.push(row);
+            if (!eat_op(p, ",")) {
+                break;
+            }
+        }
+    } else {
+        query.push(select_stmt(p)?);
+    }
+    var do_nothing = false;
+    if (eat_word(p, "on")) {
+        expect_word(p, "conflict")?;
+        if (eat_op(p, "(")) {
+            ident(p)?;
+            expect_op(p, ")")?;
+        }
+        expect_word(p, "do")?;
+        if (!eat_word(p, "nothing")) {
+            return err("0A000", "ON CONFLICT DO UPDATE is not supported");
+        }
+        do_nothing = true;
+    }
+    let returning = returning_list(p)?;
+    Result.Ok(
+        Stmt.Insert(
+            Insert {
+                table: table,
+                columns: cols,
+                rows: rows,
+                query: query,
+                returning: returning,
+                do_nothing: do_nothing
+            }
+        )
+    )
+}
+
+fn returning_list(p: Parser) -> Result<[SelItem], SqlError> {
+    if (eat_word(p, "returning")) {
+        return select_items(p);
+    }
+    Result.Ok([])
+}
+
+fn update(p: Parser) -> Result<Stmt, SqlError> {
+    let table = table_name(p)?;
+    let alias = opt_alias(p)?;
+    expect_word(p, "set")?;
+    var sets: [Assign] = [];
+    while (true) {
+        let col = ident(p)?;
+        expect_op(p, "=")?;
+        let v = if (eat_word(p, "default")) {
+            Expr.Func("__default", [], false, false)
+        } else {
+            expr(p)?
+        };
+        sets.push(Assign { column: col, value: v });
+        if (!eat_op(p, ",")) {
+            break;
+        }
+    }
+    var w: [Expr] = [];
+    if (eat_word(p, "where")) {
+        w.push(expr(p)?);
+    }
+    let returning = returning_list(p)?;
+    Result.Ok(
+        Stmt.Update(
+            Update { table: table, alias: alias, sets: sets, where_: w, returning: returning }
+        )
+    )
+}
+
+fn delete(p: Parser) -> Result<Stmt, SqlError> {
+    expect_word(p, "from")?;
+    let table = table_name(p)?;
+    let alias = opt_alias(p)?;
+    var w: [Expr] = [];
+    if (eat_word(p, "where")) {
+        w.push(expr(p)?);
+    }
+    let returning = returning_list(p)?;
+    Result.Ok(Stmt.Delete(Delete { table: table, alias: alias, where_: w, returning: returning }))
+}
+
+fn opt_alias(p: Parser) -> Result<string, SqlError> {
+    if (eat_word(p, "as")) {
+        return ident(p);
+    }
+    match (peek(p)) {
+        Tok.Word(w) => {
+            if (!RESERVED.contains(w)) {
+                advance(p);
+                return Result.Ok(w);
+            }
+            Result.Ok("")
+        },
+        Tok.Quoted(w) => {
+            advance(p);
+            Result.Ok(w)
+        },
+        _ => Result.Ok(""),
+    }
+}
+
+// ---- SELECT
+
+fn empty_select() -> Select {
+    Select {
+        distinct: false,
+        items: [],
+        from: [],
+        where_: [],
+        group_by: [],
+        having: [],
+        order_by: [],
+        limit: [],
+        offset: [],
+        set_op: "",
+        set_all: false,
+        set_rhs: []
+    }
+}
+
+/// A full query: a select core, set operations, then ORDER BY / LIMIT / OFFSET for the whole.
+fn select_stmt(p: Parser) -> Result<Select, SqlError> {
+    var s = select_core(p)?;
+    var last = s;
+    while (is_word(p, "union") || is_word(p, "except") || is_word(p, "intersect")) {
+        let op = tok_text(peek(p));
+        advance(p);
+        let all = eat_word(p, "all");
+        if (!all) {
+            eat_word(p, "distinct");
+        }
+        let rhs = select_core(p)?;
+        last.set_op = op;
+        last.set_all = all;
+        last.set_rhs = [rhs];
+        last = rhs;
+    }
+    if (eat_word(p, "order")) {
+        expect_word(p, "by")?;
+        s.order_by = order_list(p)?;
+    }
+    // LIMIT and OFFSET, in either order; FETCH FIRST n ROWS ONLY too
+    while (true) {
+        if (eat_word(p, "limit")) {
+            if (eat_word(p, "all")) {
+                continue;
+            }
+            s.limit = [expr(p)?];
+        } else if (eat_word(p, "offset")) {
+            s.offset = [expr(p)?];
+            if (!eat_word(p, "rows")) {
+                eat_word(p, "row");
+            }
+        } else if (eat_word(p, "fetch")) {
+            if (!eat_word(p, "first")) {
+                expect_word(p, "next")?;
+            }
+            s.limit = [expr(p)?];
+            if (!eat_word(p, "rows")) {
+                expect_word(p, "row")?;
+            }
+            expect_word(p, "only")?;
+        } else {
+            break;
+        }
+    }
+    Result.Ok(s)
+}
+
+fn select_core(p: Parser) -> Result<Select, SqlError> {
+    if (eat_op(p, "(")) {
+        let inner = select_stmt(p)?;
+        expect_op(p, ")")?;
+        return Result.Ok(inner);
+    }
+    var s = empty_select();
+    if (eat_word(p, "values")) {
+        // VALUES (…), (…) is a select of literal rows: a union of one-row selects
+        var first = true;
+        var last = s;
+        while (true) {
+            expect_op(p, "(")?;
+            var items: [SelItem] = [];
+            var k = 1;
+            while (true) {
+                items.push(SelItem.One(expr(p)?, "column${k}"));
+                k = k + 1;
+                if (!eat_op(p, ",")) {
+                    break;
+                }
+            }
+            expect_op(p, ")")?;
+            if (first) {
+                s.items = items;
+                first = false;
+            } else {
+                var next = empty_select();
+                next.items = items;
+                last.set_op = "union";
+                last.set_all = true;
+                last.set_rhs = [next];
+                last = next;
+            }
+            if (!eat_op(p, ",")) {
+                break;
+            }
+        }
+        return Result.Ok(s);
+    }
+    expect_word(p, "select")?;
+    if (eat_word(p, "distinct")) {
+        s.distinct = true;
+        if (is_word(p, "on")) {
+            return err("0A000", "SELECT DISTINCT ON is not supported");
+        }
+    } else {
+        eat_word(p, "all");
+    }
+    s.items = select_items(p)?;
+    if (eat_word(p, "from")) {
+        s.from = from_list(p)?;
+    }
+    if (eat_word(p, "where")) {
+        s.where_ = [expr(p)?];
+    }
+    if (eat_word(p, "group")) {
+        expect_word(p, "by")?;
+        s.group_by = [expr(p)?];
+        while (eat_op(p, ",")) {
+            s.group_by.push(expr(p)?);
+        }
+    }
+    if (eat_word(p, "having")) {
+        s.having = [expr(p)?];
+    }
+    Result.Ok(s)
+}
+
+fn select_items(p: Parser) -> Result<[SelItem], SqlError> {
+    var items: [SelItem] = [];
+    while (true) {
+        if (eat_op(p, "*")) {
+            items.push(SelItem.All(""));
+        } else if (is_ident_dot_star(p)) {
+            let q = any_name(p)?;
+            advance(p);
+            advance(p);
+            items.push(SelItem.All(q));
+        } else {
+            let e = expr(p)?;
+            var alias = "";
+            if (eat_word(p, "as")) {
+                alias = any_name(p)?;
+            } else {
+                match (peek(p)) {
+                    Tok.Word(w) => {
+                        if (!RESERVED.contains(w)) {
+                            alias = w;
+                            advance(p);
+                        }
+                    },
+                    Tok.Quoted(w) => {
+                        alias = w;
+                        advance(p);
+                    },
+                    _ => { },
+                }
+            }
+            items.push(SelItem.One(e, alias));
+        }
+        if (!eat_op(p, ",")) {
+            break;
+        }
+    }
+    Result.Ok(items)
+}
+
+fn is_ident_dot_star(p: Parser) -> bool {
+    let name = match (peek(p)) {
+        Tok.Word(_) => true,
+        Tok.Quoted(_) => true,
+        _ => false,
+    };
+    let dot = match (peek_at(p, 1)) {
+        Tok.Op(o) => o == ".",
+        _ => false,
+    };
+    let star = match (peek_at(p, 2)) {
+        Tok.Op(o) => o == "*",
+        _ => false,
+    };
+    name && dot && star
+}
+
+fn from_list(p: Parser) -> Result<[FromItem], SqlError> {
+    var out: [FromItem] = [from_item(p, "")?];
+    while (true) {
+        if (eat_op(p, ",")) {
+            out.push(from_item(p, "cross")?);
+            continue;
+        }
+        var kind = "";
+        if (eat_word(p, "join")) {
+            kind = "inner";
+        } else if (eat_word(p, "inner")) {
+            expect_word(p, "join")?;
+            kind = "inner";
+        } else if (eat_word(p, "left")) {
+            eat_word(p, "outer");
+            expect_word(p, "join")?;
+            kind = "left";
+        } else if (eat_word(p, "cross")) {
+            expect_word(p, "join")?;
+            kind = "cross";
+        } else if (is_word(p, "right") || is_word(p, "full") || is_word(p, "natural")) {
+            return err("0A000", "RIGHT, FULL and NATURAL joins are not supported");
+        } else {
+            break;
+        }
+        var item = from_item(p, kind)?;
+        if (kind != "cross") {
+            if (eat_word(p, "using")) {
+                return err("0A000", "JOIN … USING is not supported (write ON)");
+            }
+            expect_word(p, "on")?;
+            item.on = [expr(p)?];
+        }
+        out.push(item);
+    }
+    Result.Ok(out)
+}
+
+fn from_item(p: Parser, join_kind: string) -> Result<FromItem, SqlError> {
+    if (is_op(p, "(")) {
+        advance(p);
+        let sub = select_stmt(p)?;
+        expect_op(p, ")")?;
+        let alias = opt_alias(p)?;
+        if (alias == "") {
+            return err("42601", "subquery in FROM must have an alias");
+        }
+        return Result.Ok(FromItem { table: "", alias: alias, join: join_kind, on: [], sub: [sub] });
+    }
+    let t = table_name(p)?;
+    let alias = opt_alias(p)?;
+    Result.Ok(
+        FromItem {
+            table: t,
+            alias: if (alias == "") { t } else { alias },
+            join: join_kind,
+            on: [],
+            sub: []
+        }
+    )
+}
+
+fn order_list(p: Parser) -> Result<[OrderItem], SqlError> {
+    var out: [OrderItem] = [];
+    while (true) {
+        let e = expr(p)?;
+        var desc = false;
+        if (eat_word(p, "desc")) {
+            desc = true;
+        } else {
+            eat_word(p, "asc");
+        }
+        var nulls = 0;
+        if (eat_word(p, "nulls")) {
+            if (eat_word(p, "first")) {
+                nulls = 1;
+            } else {
+                expect_word(p, "last")?;
+                nulls = 2;
+            }
+        }
+        out.push(OrderItem { expr: e, desc: desc, nulls: nulls });
+        if (!eat_op(p, ",")) {
+            break;
+        }
+    }
+    Result.Ok(out)
+}
+
+// ---- expressions, lowest precedence first
+
+fn expr(p: Parser) -> Result<Expr, SqlError> {
+    var left = and_expr(p)?;
+    while (eat_word(p, "or")) {
+        left = Expr.Binary("or", left, and_expr(p)?);
+    }
+    Result.Ok(left)
+}
+
+fn and_expr(p: Parser) -> Result<Expr, SqlError> {
+    var left = not_expr(p)?;
+    while (eat_word(p, "and")) {
+        left = Expr.Binary("and", left, not_expr(p)?);
+    }
+    Result.Ok(left)
+}
+
+fn not_expr(p: Parser) -> Result<Expr, SqlError> {
+    if (eat_word(p, "not")) {
+        return Result.Ok(Expr.Unary("not", not_expr(p)?));
+    }
+    is_expr(p)
+}
+
+fn is_expr(p: Parser) -> Result<Expr, SqlError> {
+    var left = cmp_expr(p)?;
+    while (is_word(p, "is")) {
+        advance(p);
+        let neg = eat_word(p, "not");
+        if (eat_word(p, "null")) {
+            left = Expr.IsNull(left, neg);
+        } else if (eat_word(p, "true")) {
+            left = is_bool(left, true, neg);
+        } else if (eat_word(p, "false")) {
+            left = is_bool(left, false, neg);
+        } else if (eat_word(p, "distinct")) {
+            expect_word(p, "from")?;
+            let right = cmp_expr(p)?;
+            let f = Expr.Func("__distinct", [left, right], false, false);
+            left = if (neg) { Expr.Unary("not", f) } else { f };
+        } else {
+            return near(p);
+        }
+    }
+    Result.Ok(left)
+}
+
+// `x IS TRUE` is never NULL: coalesce(x = true, false).
+fn is_bool(e: Expr, b: bool, neg: bool) -> Expr {
+    let test = Expr.Func(
+        "coalesce",
+        [Expr.Binary("=", e, Expr.Lit(Value.Bool(b))), Expr.Lit(Value.Bool(false))],
+        false,
+        false
+    );
+    if (neg) {
+        Expr.Unary("not", test)
+    } else {
+        test
+    }
+}
+
+fn cmp_expr(p: Parser) -> Result<Expr, SqlError> {
+    let left = pred_expr(p)?;
+    match (peek(p)) {
+        Tok.Op(o) => {
+            if (["=", "<", ">", "<=", ">=", "<>"].contains(o)) {
+                advance(p);
+                let right = pred_expr(p)?;
+                return Result.Ok(Expr.Binary(o, left, right));
+            }
+            Result.Ok(left)
+        },
+        _ => Result.Ok(left),
+    }
+}
+
+// BETWEEN, IN, LIKE (with an optional NOT in front)
+fn pred_expr(p: Parser) -> Result<Expr, SqlError> {
+    let left = concat_expr(p)?;
+    var neg = false;
+    if (is_word(p, "not")
+        && (is_word_at(p, 1, "between")
+            || is_word_at(p, 1, "in")
+            || is_word_at(p, 1, "like")
+            || is_word_at(p, 1, "ilike"))) {
+        advance(p);
+        neg = true;
+    }
+    if (eat_word(p, "between")) {
+        let lo = concat_expr(p)?;
+        expect_word(p, "and")?;
+        let hi = concat_expr(p)?;
+        return Result.Ok(Expr.Between(left, lo, hi, neg));
+    }
+    if (eat_word(p, "in")) {
+        expect_op(p, "(")?;
+        if (is_word(p, "select")) {
+            let sub = select_stmt(p)?;
+            expect_op(p, ")")?;
+            return Result.Ok(Expr.InSelect(left, sub, neg));
+        }
+        var items: [Expr] = [expr(p)?];
+        while (eat_op(p, ",")) {
+            items.push(expr(p)?);
+        }
+        expect_op(p, ")")?;
+        return Result.Ok(Expr.InList(left, items, neg));
+    }
+    if (eat_word(p, "like")) {
+        return Result.Ok(Expr.Like(left, concat_expr(p)?, neg, false));
+    }
+    if (eat_word(p, "ilike")) {
+        return Result.Ok(Expr.Like(left, concat_expr(p)?, neg, true));
+    }
+    Result.Ok(left)
+}
+
+fn concat_expr(p: Parser) -> Result<Expr, SqlError> {
+    var left = add_expr(p)?;
+    while (eat_op(p, "||")) {
+        left = Expr.Binary("||", left, add_expr(p)?);
+    }
+    Result.Ok(left)
+}
+
+fn add_expr(p: Parser) -> Result<Expr, SqlError> {
+    var left = mul_expr(p)?;
+    while (true) {
+        if (eat_op(p, "+")) {
+            left = Expr.Binary("+", left, mul_expr(p)?);
+        } else if (eat_op(p, "-")) {
+            left = Expr.Binary("-", left, mul_expr(p)?);
+        } else {
+            break;
+        }
+    }
+    Result.Ok(left)
+}
+
+fn mul_expr(p: Parser) -> Result<Expr, SqlError> {
+    var left = unary_level(p)?;
+    while (true) {
+        if (eat_op(p, "*")) {
+            left = Expr.Binary("*", left, unary_level(p)?);
+        } else if (eat_op(p, "/")) {
+            left = Expr.Binary("/", left, unary_level(p)?);
+        } else if (eat_op(p, "%")) {
+            left = Expr.Binary("%", left, unary_level(p)?);
+        } else {
+            break;
+        }
+    }
+    Result.Ok(left)
+}
+
+fn unary_level(p: Parser) -> Result<Expr, SqlError> {
+    if (eat_op(p, "-")) {
+        // fold a negative numeric literal so that -9223372036854775808 is representable
+        match (peek(p)) {
+            Tok.Num(n) => {
+                if (!is_op_at(p, 1, "::")) {
+                    advance(p);
+                    return Result.Ok(number("-" + n)?);
+                }
+            },
+            _ => { },
+        }
+        return Result.Ok(Expr.Unary("-", unary_level(p)?));
+    }
+    if (eat_op(p, "+")) {
+        return unary_level(p);
+    }
+    postfix(p)
+}
+
+fn is_op_at(p: Parser, k: int, o: string) -> bool {
+    match (peek_at(p, k)) {
+        Tok.Op(x) => x == o,
+        _ => false,
+    }
+}
+
+fn postfix(p: Parser) -> Result<Expr, SqlError> {
+    var e = primary(p)?;
+    while (eat_op(p, "::")) {
+        e = Expr.Cast(e, type_name(p)?);
+    }
+    Result.Ok(e)
+}
+
+fn type_name(p: Parser) -> Result<Ty, SqlError> {
+    let n = any_name(p)?;
+    if (n == "double") {
+        expect_word(p, "precision")?;
+        return Result.Ok(Ty.Real);
+    }
+    if (n == "character") {
+        eat_word(p, "varying");
+    }
+    let t = match (parse_ty(n)) {
+        Option.Some(t) => t,
+        Option.None => {
+            if (n == "character") {
+                Ty.Text
+            } else {
+                return err("42704", "type \"${n}\" does not exist");
+            }
+        },
+    };
+    if (eat_op(p, "(")) {
+        while (!eat_op(p, ")")) {
+            if (at_end(p)) {
+                return near(p);
+            }
+            advance(p);
+        }
+    }
+    Result.Ok(t)
+}
+
+fn number(text: string) -> Result<Expr, SqlError> {
+    if (text.contains(".") || text.contains("e") || text.contains("E")) {
+        return match (parse_float(text)) {
+            Option.Some(f) => Result.Ok(Expr.Lit(Value.Real(f))),
+            Option.None => err("22P02", "invalid number \"${text}\""),
+        };
+    }
+    match (parse_int(text)) {
+        Option.Some(n) => Result.Ok(Expr.Lit(Value.Int(n))),
+        // past 64 bits PostgreSQL makes it numeric; here it becomes a float
+        Option.None => Result.Ok(Expr.Lit(Value.Real(parse_float(text).unwrap_or(0.0)))),
+    }
+}
+
+fn primary(p: Parser) -> Result<Expr, SqlError> {
+    let t = peek(p);
+    match (t) {
+        Tok.Num(n) => {
+            advance(p);
+            number(n)
+        },
+        Tok.Str(s) => {
+            advance(p);
+            Result.Ok(Expr.Str(s))
+        },
+        Tok.Param(n) => {
+            advance(p);
+            if (n < 1) {
+                return err("42P02", "there is no parameter $${n}");
+            }
+            Result.Ok(Expr.Param(n))
+        },
+        Tok.Op(o) => {
+            if (o == "(") {
+                advance(p);
+                if (is_word(p, "select")) {
+                    let sub = select_stmt(p)?;
+                    expect_op(p, ")")?;
+                    return Result.Ok(Expr.Subquery(sub));
+                }
+                let e = expr(p)?;
+                expect_op(p, ")")?;
+                return Result.Ok(e);
+            }
+            near(p)
+        },
+        Tok.Quoted(name) => {
+            advance(p);
+            column_rest(p, name)
+        },
+        Tok.Word(w) => {
+            if (w == "null") {
+                advance(p);
+                return Result.Ok(Expr.Lit(Value.Null));
+            }
+            if (w == "true") {
+                advance(p);
+                return Result.Ok(Expr.Lit(Value.Bool(true)));
+            }
+            if (w == "false") {
+                advance(p);
+                return Result.Ok(Expr.Lit(Value.Bool(false)));
+            }
+            if (w == "case") {
+                advance(p);
+                return case_expr(p);
+            }
+            if (w == "exists") {
+                advance(p);
+                expect_op(p, "(")?;
+                let sub = select_stmt(p)?;
+                expect_op(p, ")")?;
+                return Result.Ok(Expr.Exists(sub, false));
+            }
+            if (w == "cast") {
+                advance(p);
+                expect_op(p, "(")?;
+                let e = expr(p)?;
+                expect_word(p, "as")?;
+                let ty = type_name(p)?;
+                expect_op(p, ")")?;
+                return Result.Ok(Expr.Cast(e, ty));
+            }
+            if (w == "not" || RESERVED.contains(w)) {
+                return near(p);
+            }
+            // a typed literal: integer '5', text 'x', boolean 't'
+            match (peek_at(p, 1)) {
+                Tok.Str(s) => {
+                    match (parse_ty(w)) {
+                        Option.Some(ty) => {
+                            advance(p);
+                            advance(p);
+                            return Result.Ok(Expr.Cast(Expr.Str(s), ty));
+                        },
+                        Option.None => { },
+                    }
+                },
+                _ => { },
+            }
+            advance(p);
+            if (is_op(p, "(")) {
+                return func_call(p, w);
+            }
+            if (["current_timestamp", "current_date", "now"].contains(w)) {
+                return err("0A000", "date and time types are not supported");
+            }
+            column_rest(p, w)
+        },
+        Tok.End => near(p),
+    }
+}
+
+fn column_rest(p: Parser, first: string) -> Result<Expr, SqlError> {
+    if (eat_op(p, ".")) {
+        let second = any_name(p)?;
+        return Result.Ok(Expr.Col(first, second));
+    }
+    Result.Ok(Expr.Col("", first))
+}
+
+fn func_call(p: Parser, name: string) -> Result<Expr, SqlError> {
+    expect_op(p, "(")?;
+    if (eat_op(p, "*")) {
+        expect_op(p, ")")?;
+        return Result.Ok(Expr.Func(name, [], false, true));
+    }
+    let distinct = eat_word(p, "distinct");
+    var args: [Expr] = [];
+    if (!is_op(p, ")")) {
+        args.push(expr(p)?);
+        // substring(s FROM a FOR b), trim(… FROM …) are not here: substr(s, a, b) is
+        while (eat_op(p, ",")) {
+            args.push(expr(p)?);
+        }
+    }
+    expect_op(p, ")")?;
+    if (is_word(p, "over")) {
+        return err("0A000", "window functions are not supported");
+    }
+    Result.Ok(Expr.Func(name, args, distinct, false))
+}
+
+fn case_expr(p: Parser) -> Result<Expr, SqlError> {
+    var operand: [Expr] = [];
+    if (!is_word(p, "when")) {
+        operand.push(expr(p)?);
+    }
+    var whens: [Expr] = [];
+    var thens: [Expr] = [];
+    while (eat_word(p, "when")) {
+        whens.push(expr(p)?);
+        expect_word(p, "then")?;
+        thens.push(expr(p)?);
+    }
+    if (whens.len() == 0) {
+        return near(p);
+    }
+    var otherwise: [Expr] = [];
+    if (eat_word(p, "else")) {
+        otherwise.push(expr(p)?);
+    }
+    expect_word(p, "end")?;
+    Result.Ok(Expr.Case(operand, whens, thens, otherwise))
+}

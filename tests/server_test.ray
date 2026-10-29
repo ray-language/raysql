@@ -1,0 +1,182 @@
+// End to end over TCP, with raylang's own PostgreSQL client (db/postgres) as the other side:
+// SCRAM-SHA-256, the extended protocol with $n parameters, transactions, concurrent clients.
+// One @test: listeners outlive a test function under `ray test`.
+
+import std/fs;
+import db/postgres;
+import server;
+import config;
+import pgwire;
+
+fn must<T>(r: Result<T, string>, what: string) -> T {
+    match (r) {
+        Result.Ok(v) => v,
+        Result.Err(e) => panic("${what}: ${e}"),
+    }
+}
+
+fn worker(port: int, k: int, done: Channel<string>) {
+    let c = match (postgres.connect("127.0.0.1", port, "app", "s3cret", "raysql", "worker${k}nonce")) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            send(done, "connect: ${e}");
+            return;
+        },
+    };
+    for i in 0..25 {
+        match (postgres.exec(c, "insert into hits (worker, n) values ($1, $2)", ["${k}", "${i}"])) {
+            Result.Ok(_) => { },
+            Result.Err(e) => {
+                send(done, "insert: ${e}");
+                return;
+            },
+        }
+    }
+    postgres.disconnect(c);
+    send(done, "");
+}
+
+@test
+fn postgres_clients_talk_to_raysql() {
+    let dir = must(fs.make_temp_dir("raysql-server"), "temp dir");
+    var cfg = config.defaults();
+    cfg.port = 0;
+    cfg.data = "${dir}/data";
+    cfg.users.insert("app", config.verifier_of("s3cret"));
+    // a stored verifier, as `raysql passwd` prints it, works the same as a plain password
+    let v = pgwire.make_verifier("other", bytes_of([1, 2, 3, 4]), 4096);
+    cfg.users.insert("ops", config.verifier_of(pgwire.verifier_text(v)));
+    let s = must(server.start(cfg), "start");
+    let port = s.port;
+
+    // authentication
+    assert(postgres.connect("127.0.0.1", port, "app", "wrong", "raysql", "n1").is_err());
+    assert(postgres.connect("127.0.0.1", port, "nobody", "s3cret", "raysql", "n2").is_err());
+    let ops = must(postgres.connect("127.0.0.1", port, "ops", "other", "raysql", "n3"), "ops");
+    postgres.disconnect(ops);
+    let c = must(postgres.connect("127.0.0.1", port, "app", "s3cret", "raysql", "n4"), "connect");
+
+    // schema and parameters
+    must(
+        postgres.exec(
+            c,
+            "create table items (id bigserial primary key, name text not null, price float8, tag text)",
+            []
+        ),
+        "create"
+    );
+    assert_eq(
+        must(
+            postgres.exec(
+                c,
+                "insert into items (name, price, tag) values ($1, $2, $3)",
+                ["pen", "1.5", "office"]
+            ),
+            "insert"
+        ),
+        1
+    );
+    must(
+        postgres.exec(c, "insert into items (name, price) values ($1, $2)", ["cup", "4"]),
+        "insert 2"
+    );
+    must(
+        postgres.exec(c, "insert into items (name, price, tag) values ('it''s', 2.25, '')", []),
+        "insert 3"
+    );
+    let rows = must(
+        postgres.query(
+            c,
+            "select id, name, price, tag from items where price > $1 order by price",
+            ["1"]
+        ),
+        "query"
+    );
+    assert_eq(rows.len(), 3);
+    assert_eq(rows[0][1], "pen");
+    assert_eq(rows[1][2], "2.25");
+    assert_eq(rows[2][2], "4");
+    // NULL and '' both arrive as "" through db/postgres (finding #300)
+    assert_eq(rows[2][3], "");
+    assert_eq(rows[1][3], "");
+    let one = must(
+        postgres.query(c, "select count(*), sum(price) from items where name like $1", ["%p%"]),
+        "like"
+    );
+    assert_eq(one[0][0], "2");
+    assert_eq(one[0][1], "5.5");
+    // a parameter is a value, never SQL
+    let inj = must(
+        postgres.query(c, "select count(*) from items where name = $1", ["x' or '1' = '1"]),
+        "inject"
+    );
+    assert_eq(inj[0][0], "0");
+    // errors come back as errors, and the connection keeps working
+    assert(postgres.query(c, "select nope from items", []).is_err());
+    assert(postgres.exec(c, "insert into items (name) values ($1)", ["pen"]).is_ok());
+    assert(postgres.query(c, "select 1 / 0", []).is_err());
+    assert_eq(must(postgres.query(c, "select count(*) from items", []), "after errors")[0][0], "4");
+
+    // a transaction through the pool: committed as a whole, or not at all
+    let p = postgres.pool("127.0.0.1", port, "app", "s3cret", "raysql", 4);
+    let ok = postgres.pool_tx(p, fn(t: postgres.Conn) -> Result<int, string> {
+        postgres.exec(t, "update items set price = price * 2 where name = $1", ["pen"])?;
+        postgres.exec(t, "delete from items where name = $1", ["cup"])
+    });
+    match (ok) {
+        Result.Ok(_) => { },
+        Result.Err(e) => panic("pool_tx: ${e}"),
+    }
+    let bad = postgres.pool_tx(p, fn(t: postgres.Conn) -> Result<int, string> {
+        postgres.exec(t, "delete from items", [])?;
+        postgres.exec(t, "insert into items (name) values (null)", [])
+    });
+    assert(bad.is_err());
+    let after = must(
+        postgres.pool_query(p, "select name, price from items order by id", []),
+        "after tx"
+    );
+    assert_eq(after.len(), 3);
+    assert_eq(after[0][1], "3");
+    postgres.pool_close(p);
+
+    // concurrent clients, each on its own connection
+    must(postgres.exec(c, "create table hits (worker int, n int)", []), "hits");
+    let done: Channel<string> = Channel.bounded(8);
+    for k in 0..8 {
+        spawn(fn() {
+            worker(port, k, done);
+        });
+    }
+    for _ in 0..8 {
+        assert_eq(recv(done).unwrap_or("closed"), "");
+    }
+    let counts = must(
+        postgres.query(c, "select count(*), count(distinct worker), sum(n) from hits", []),
+        "hits count"
+    );
+    assert_eq(counts[0][0], "200");
+    assert_eq(counts[0][1], "8");
+    assert_eq(counts[0][2], "2400");
+    postgres.disconnect(c);
+    server.stop(s);
+
+    // everything is still there after a restart
+    var again = cfg;
+    let s2 = must(server.start(again), "restart");
+    let c2 = must(
+        postgres.connect("127.0.0.1", s2.port, "app", "s3cret", "raysql", "n5"),
+        "reconnect"
+    );
+    assert_eq(must(postgres.query(c2, "select count(*) from hits", []), "hits again")[0][0], "200");
+    assert_eq(
+        must(
+            postgres.query(c2, "select price from items where name = 'pen' order by id limit 1", []),
+            "pen"
+        )[0][0],
+        "3"
+    );
+    postgres.disconnect(c2);
+    server.stop(s2);
+    fs.remove_all(dir);
+}

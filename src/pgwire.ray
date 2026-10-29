@@ -1,0 +1,399 @@
+//! The PostgreSQL frontend/backend protocol, version 3: framing, the messages raysql sends, and
+//! SCRAM-SHA-256 (RFC 5802, RFC 7677) on the server side.
+
+import std/net;
+import std/crypto;
+import std/base64;
+import std/collections/bytesbuilder as bb;
+from value import Value, Ty, ty_oid, ty_len, to_text;
+
+pub const SSL_REQUEST: int = 80877103;
+
+pub const GSS_REQUEST: int = 80877104;
+
+pub const CANCEL_REQUEST: int = 80877102;
+
+pub const PROTOCOL_3: int = 196608;
+
+pub const MAX_MESSAGE: int = 64 * 1024 * 1024;
+
+/// A connection: its socket, what has been read and not consumed, and what is waiting to be sent.
+pub struct Conn {
+    h: int,
+    buf: bytes,
+    pos: int,
+    out: bb.BytesBuilder,
+}
+
+pub fn new_conn(h: int) -> Conn {
+    Conn { h: h, buf: bytes_of([]), pos: 0, out: bb.new() }
+}
+
+/// Exactly `n` bytes from the peer (Err on EOF or a socket error).
+pub fn read_exact(c: Conn, n: int) -> Result<bytes, string> {
+    while (c.buf.len() - c.pos < n) {
+        let chunk = net.socket_read_bytes(c.h)?;
+        if (chunk.len() == 0) {
+            return Result.Err("eof");
+        }
+        // keep only what is not consumed yet
+        c.buf = if (c.pos == c.buf.len()) {
+            chunk
+        } else {
+            bytes_concat([c.buf.sub_bytes(c.pos, c.buf.len()), chunk])
+        };
+        c.pos = 0;
+    }
+    let out = c.buf.sub_bytes(c.pos, c.pos + n);
+    c.pos = c.pos + n;
+    Result.Ok(out)
+}
+
+pub fn u32_at(b: bytes, at: int) -> int {
+    (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
+}
+
+pub fn i32_at(b: bytes, at: int) -> int {
+    let n = u32_at(b, at);
+    if (n >= 0x80000000) {
+        n - 0x100000000
+    } else {
+        n
+    }
+}
+
+pub fn u16_at(b: bytes, at: int) -> int {
+    (b[at] << 8) | b[at + 1]
+}
+
+/// A message after startup: its type byte and payload.
+pub fn read_message(c: Conn) -> Result<(int, bytes), string> {
+    let head = read_exact(c, 5)?;
+    let len = u32_at(head, 1);
+    if (len < 4 || len > MAX_MESSAGE) {
+        return Result.Err("bad message length ${len}");
+    }
+    let body = read_exact(c, len - 4)?;
+    Result.Ok((head[0], body))
+}
+
+/// The startup packet (no type byte): its code and payload.
+pub fn read_startup(c: Conn) -> Result<(int, bytes), string> {
+    let head = read_exact(c, 8)?;
+    let len = u32_at(head, 0);
+    if (len < 8 || len > 10000) {
+        return Result.Err("bad startup length ${len}");
+    }
+    let body = read_exact(c, len - 8)?;
+    Result.Ok((u32_at(head, 4), body))
+}
+
+/// A cursor over a message payload.
+pub struct Fields {
+    b: bytes,
+    pos: int,
+    bad: bool,
+}
+
+pub fn fields(b: bytes) -> Fields {
+    Fields { b: b, pos: 0, bad: false }
+}
+
+pub fn cstr(f: Fields) -> string {
+    match (f.b.index_of_from(bytes_of([0]), f.pos)) {
+        Option.Some(i) => {
+            let s = from_utf8(f.b.sub_bytes(f.pos, i)).unwrap_or("");
+            f.pos = i + 1;
+            s
+        },
+        Option.None => {
+            f.bad = true;
+            ""
+        },
+    }
+}
+
+pub fn int16(f: Fields) -> int {
+    if (f.pos + 2 > f.b.len()) {
+        f.bad = true;
+        return 0;
+    }
+    let n = u16_at(f.b, f.pos);
+    f.pos = f.pos + 2;
+    if (n >= 0x8000) {
+        n - 0x10000
+    } else {
+        n
+    }
+}
+
+pub fn int32(f: Fields) -> int {
+    if (f.pos + 4 > f.b.len()) {
+        f.bad = true;
+        return 0;
+    }
+    let n = i32_at(f.b, f.pos);
+    f.pos = f.pos + 4;
+    n
+}
+
+pub fn take(f: Fields, n: int) -> bytes {
+    if (n < 0 || f.pos + n > f.b.len()) {
+        f.bad = true;
+        return bytes_of([]);
+    }
+    let out = f.b.sub_bytes(f.pos, f.pos + n);
+    f.pos = f.pos + n;
+    out
+}
+
+pub fn byte(f: Fields) -> int {
+    if (f.pos >= f.b.len()) {
+        f.bad = true;
+        return 0;
+    }
+    let x = f.b[f.pos];
+    f.pos = f.pos + 1;
+    x
+}
+
+// ---- outgoing
+
+fn put_u(b: bb.BytesBuilder, n: int, width: int) {
+    var i = width - 1;
+    while (i >= 0) {
+        bb.push_byte(b, (n >> (8 * i)) & 0xFF);
+        i = i - 1;
+    }
+}
+
+fn put_cstr(b: bb.BytesBuilder, s: string) {
+    bb.push(b, s.to_bytes());
+    bb.push_byte(b, 0);
+}
+
+/// Queues a message: type byte, length, payload.
+pub fn message(c: Conn, kind: char, payload: bytes) {
+    bb.push_byte(c.out, char_code(kind));
+    put_u(c.out, payload.len() + 4, 4);
+    bb.push(c.out, payload);
+}
+
+/// Sends what is queued.
+pub fn flush(c: Conn) -> Result<int, string> {
+    if (bb.len(c.out) == 0) {
+        return Result.Ok(0);
+    }
+    let data = bb.build(c.out);
+    c.out = bb.new();
+    net.socket_write_bytes(c.h, data)
+}
+
+pub fn pending(c: Conn) -> int {
+    bb.len(c.out)
+}
+
+pub fn auth(c: Conn, code: int, extra: bytes) {
+    let b = bb.new();
+    put_u(b, code, 4);
+    bb.push(b, extra);
+    message(c, 'R', bb.build(b));
+}
+
+pub fn parameter_status(c: Conn, name: string, value: string) {
+    let b = bb.new();
+    put_cstr(b, name);
+    put_cstr(b, value);
+    message(c, 'S', bb.build(b));
+}
+
+pub fn backend_key(c: Conn, pid: int, secret: int) {
+    let b = bb.new();
+    put_u(b, pid, 4);
+    put_u(b, secret, 4);
+    message(c, 'K', bb.build(b));
+}
+
+pub fn ready(c: Conn, status: string) {
+    message(c, 'Z', status.to_bytes());
+}
+
+pub fn error(c: Conn, severity: string, code: string, msg: string) {
+    let b = bb.new();
+    bb.push_byte(b, char_code('S'));
+    put_cstr(b, severity);
+    bb.push_byte(b, char_code('V'));
+    put_cstr(b, severity);
+    bb.push_byte(b, char_code('C'));
+    put_cstr(b, code);
+    bb.push_byte(b, char_code('M'));
+    put_cstr(b, msg);
+    bb.push_byte(b, 0);
+    message(c, if (severity == "ERROR" || severity == "FATAL") { 'E' } else { 'N' }, bb.build(b));
+}
+
+pub fn row_description(c: Conn, names: [string], tys: [Ty]) {
+    let b = bb.new();
+    put_u(b, names.len(), 2);
+    for i in 0..names.len() {
+        put_cstr(b, names[i]);
+        put_u(b, 0, 4);
+        put_u(b, 0, 2);
+        put_u(b, ty_oid(tys[i]), 4);
+        put_u(b, ty_len(tys[i]) & 0xFFFF, 2);
+        put_u(b, 0xFFFFFFFF, 4);
+        put_u(b, 0, 2);
+    }
+    message(c, 'T', bb.build(b));
+}
+
+pub fn data_row(c: Conn, vals: [Value]) {
+    let b = bb.new();
+    put_u(b, vals.len(), 2);
+    for v in vals {
+        match (to_text(v)) {
+            Option.Some(s) => {
+                let x = s.to_bytes();
+                put_u(b, x.len(), 4);
+                bb.push(b, x);
+            },
+            Option.None => put_u(b, 0xFFFFFFFF, 4),
+        }
+    }
+    message(c, 'D', bb.build(b));
+}
+
+pub fn command_complete(c: Conn, tag: string) {
+    let b = bb.new();
+    put_cstr(b, tag);
+    message(c, 'C', bb.build(b));
+}
+
+pub fn parameter_description(c: Conn, oids: [int]) {
+    let b = bb.new();
+    put_u(b, oids.len(), 2);
+    for o in oids {
+        put_u(b, o, 4);
+    }
+    message(c, 't', bb.build(b));
+}
+
+pub fn negotiate_version(c: Conn, unsupported: [string]) {
+    let b = bb.new();
+    put_u(b, PROTOCOL_3, 4);
+    put_u(b, unsupported.len(), 4);
+    for o in unsupported {
+        put_cstr(b, o);
+    }
+    message(c, 'v', bb.build(b));
+}
+
+pub fn empty(kind: char, c: Conn) {
+    message(c, kind, bytes_of([]));
+}
+
+// ---- SCRAM-SHA-256
+
+/// What the server keeps for a password: never the password itself.
+pub struct Verifier {
+    salt: bytes,
+    iterations: int,
+    stored_key: bytes,
+    server_key: bytes,
+}
+
+pub fn make_verifier(password: string, salt: bytes, iterations: int) -> Verifier {
+    let salted = crypto.pbkdf2_hmac_sha256(password.to_bytes(), salt, iterations, 32)
+        .unwrap_or(bytes_of([]));
+    let client_key = crypto.hmac_sha256(salted, "Client Key".to_bytes());
+    Verifier {
+        salt: salt,
+        iterations: iterations,
+        stored_key: crypto.sha256(client_key),
+        server_key: crypto.hmac_sha256(salted, "Server Key".to_bytes())
+    }
+}
+
+/// PostgreSQL's text form: `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`.
+pub fn verifier_text(v: Verifier) -> string {
+    "SCRAM-SHA-256$${v.iterations}:${base64.base64(v.salt)}$${base64.base64(v.stored_key)}:${base64.base64(v.server_key)}"
+}
+
+pub fn parse_verifier(s: string) -> Option<Verifier> {
+    let rest = match (s.strip_prefix("SCRAM-SHA-256$")) {
+        Option.Some(r) => r,
+        Option.None => return Option.None,
+    };
+    let halves = rest.split("$");
+    if (halves.len() != 2) {
+        return Option.None;
+    }
+    let a = halves[0].split(":");
+    let k = halves[1].split(":");
+    if (a.len() != 2 || k.len() != 2) {
+        return Option.None;
+    }
+    let iterations = parse_int(a[0])?;
+    let salt = base64.base64_decode(a[1]).ok()?;
+    let stored = base64.base64_decode(k[0]).ok()?;
+    let server = base64.base64_decode(k[1]).ok()?;
+    if (stored.len() != 32 || server.len() != 32) {
+        return Option.None;
+    }
+    Option.Some(
+        Verifier { salt: salt, iterations: iterations, stored_key: stored, server_key: server }
+    )
+}
+
+/// The attributes of a SCRAM message (`r=…,s=…`).
+pub fn scram_attrs(msg: string) -> Map<string, string> {
+    let m: Map<string, string> = Map.new();
+    for part in msg.split(",") {
+        if (part.len() >= 2 && part[1] == '=') {
+            m.insert(part.substring(0, 1), part.substring(2, part.len()));
+        }
+    }
+    m
+}
+
+fn xor(a: bytes, b: bytes) -> bytes {
+    var out: [int] = [];
+    for i in 0..a.len() {
+        out.push(a[i] ^ b[i]);
+    }
+    bytes_of(out)
+}
+
+// Equal without stopping at the first difference.
+fn same(a: bytes, b: bytes) -> bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var d = 0;
+    for i in 0..a.len() {
+        d = d | (a[i] ^ b[i]);
+    }
+    d == 0
+}
+
+/// Checks the client's proof; on success, the server signature to send back (`v=`).
+pub fn scram_check(v: Verifier, auth_message: string, proof_b64: string) -> Option<string> {
+    let proof = base64.base64_decode(proof_b64).ok()?;
+    if (proof.len() != 32) {
+        return Option.None;
+    }
+    let sig = crypto.hmac_sha256(v.stored_key, auth_message.to_bytes());
+    let client_key = xor(proof, sig);
+    if (!same(crypto.sha256(client_key), v.stored_key)) {
+        return Option.None;
+    }
+    Option.Some(base64.base64(crypto.hmac_sha256(v.server_key, auth_message.to_bytes())))
+}
+
+/// SASL payloads are length-prefixed inside the message.
+pub fn sasl_mechanisms() -> bytes {
+    let b = bb.new();
+    put_cstr(b, "SCRAM-SHA-256");
+    bb.push_byte(b, 0);
+    bb.build(b)
+}

@@ -1,0 +1,103 @@
+//! What the binder makes of a statement: expressions with their columns resolved to positions in
+//! a row, and the plan of a query.
+
+from value import Value, Ty;
+
+pub enum BExpr {
+    Const(Value),
+    /// `$n` (0-based here), already in its value form.
+    Param(int),
+    /// A column of the current row.
+    Col(int),
+    /// A column of an enclosing query's row (levels up, position): correlated subqueries.
+    Outer(int, int),
+    Neg(BExpr),
+    Not(BExpr),
+    And(BExpr, BExpr),
+    Or(BExpr, BExpr),
+    /// "+", "-", "*", "/", "%" over ints or floats (the result type says which).
+    Arith(string, BExpr, BExpr, Ty),
+    /// "=", "<", ">", "<=", ">=", "<>"
+    Cmp(string, BExpr, BExpr),
+    Concat(BExpr, BExpr),
+    IsNull(BExpr, bool),
+    InList(BExpr, [BExpr], bool),
+    /// IN over a fixed set: the keys of its values, whether it holds a NULL, negated.
+    InSet(BExpr, Map<string, bool>, bool, bool),
+    Like(BExpr, BExpr, bool, bool),
+    /// CASE: operand (0 or 1), whens, thens, else (0 or 1).
+    Case([BExpr], [BExpr], [BExpr], [BExpr]),
+    Cast(BExpr, Ty),
+    Call(string, [BExpr]),
+    /// A subquery run for each row (it reads the outer row): "scalar", "exists", "in" with the
+    /// left operand, negated.
+    Sub(string, Plan, [BExpr], bool),
+}
+
+pub struct AggSpec {
+    name: string,
+    args: [BExpr],
+    distinct: bool,
+    star: bool,
+    ty: Ty,
+}
+
+/// How a source is reached.
+pub struct Access {
+    /// "scan", "probe" (an index with a key computed from constants or from the row so far),
+    /// "hash" (a hash join on `key_left` = `key_right`).
+    kind: string,
+    index: string,
+    keys: [BExpr],
+    key_left: [BExpr],
+    key_right: [BExpr],
+}
+
+pub struct Source {
+    table: string,
+    sub: [Plan],
+    width: int,
+    /// Where its columns start in the joined row.
+    base: int,
+    join: string,
+    /// ON conditions not used by the access path, over the joined row.
+    on: [BExpr],
+    /// WHERE conjuncts that can run as soon as this source is joined.
+    filter: [BExpr],
+    access: Access,
+}
+
+pub struct SortKey {
+    expr: BExpr,
+    desc: bool,
+    nulls_first: bool,
+}
+
+pub struct Plan {
+    sources: [Source],
+    /// WHERE conjuncts left for after every join.
+    where_: [BExpr],
+    grouped: bool,
+    group_keys: [BExpr],
+    aggs: [AggSpec],
+    having: [BExpr],
+    outputs: [BExpr],
+    names: [string],
+    tys: [Ty],
+    distinct: bool,
+    /// Sort keys, in the space of `outputs` (grouped: the group row; else the joined row).
+    order: [SortKey],
+    /// Sort keys of a set operation, by output position.
+    order_pos: [(int, bool, bool)],
+    limit: [BExpr],
+    offset: [BExpr],
+    set_op: string,
+    set_all: bool,
+    rhs: [Plan],
+    /// The WHERE is constant false or NULL: no source is read.
+    never: bool,
+}
+
+pub fn scan_access() -> Access {
+    Access { kind: "scan", index: "", keys: [], key_left: [], key_right: [] }
+}

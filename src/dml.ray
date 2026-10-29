@@ -1,0 +1,548 @@
+//! INSERT, UPDATE and DELETE into a transaction, and the schema statements.
+
+from value import Value, Ty, SqlError, err, cast, is_null, ty_name, same_ty, row_key;
+from ast import Expr, SelItem, Insert, Update, Delete, CreateTable, CreateIndex, ColumnDef;
+from catalog import
+    Db,
+    Txn,
+    Table,
+    Column,
+    Index,
+    table,
+    col_index,
+    scan,
+    probe,
+    tx_put,
+    tx_delete,
+    unique_violation,
+    build_index;
+from plan import BExpr, Access;
+from bind import
+    Binder,
+    ScopeCol,
+    row_space,
+    table_cols,
+    bind_expr,
+    bind_cond,
+    bind_select,
+    bind_items,
+    conjuncts,
+    single_access,
+    assign,
+    sql_of;
+from exec import Ctx, eval, run, truth;
+from parser import parse_expr_text;
+
+/// What a statement gives back: the rows of a SELECT or a RETURNING, and its count.
+pub struct Outcome {
+    names: [string],
+    tys: [Ty],
+    rows: [[Value]],
+    count: int,
+    has_rows: bool,
+}
+
+fn no_rows(n: int) -> Outcome {
+    Outcome { names: [], tys: [], rows: [], count: n, has_rows: false }
+}
+
+fn ctx_of(b: Binder) -> Ctx {
+    Ctx { db: b.db, txn: b.txn, params: b.params, outer: [] }
+}
+
+// Each column's DEFAULT, bound once per statement (serial columns are filled apart).
+fn defaults(b: Binder, t: Table) -> Result<[BExpr], SqlError> {
+    var out: [BExpr] = [];
+    for c in t.cols {
+        if (c.default_sql == "") {
+            out.push(BExpr.Const(Value.Null));
+        } else {
+            let e = parse_expr_text(c.default_sql)?;
+            let (x, ty) = bind_expr(b, e, row_space([], "DEFAULT expressions"))?;
+            out.push(assign(b, x, ty, c, t.name)?);
+        }
+    }
+    Result.Ok(out)
+}
+
+fn is_default_marker(e: Expr) -> bool {
+    match (e) {
+        Expr.Func(name, _, _, _) => name == "__default",
+        _ => false,
+    }
+}
+
+fn default_value(t: Table, i: int, defs: [BExpr], ctx: Ctx) -> Result<Value, SqlError> {
+    if (t.cols[i].serial) {
+        let v = t.serial_next[i];
+        t.serial_next[i] = v + 1;
+        return Result.Ok(Value.Int(v));
+    }
+    eval(defs[i], [], ctx)
+}
+
+fn check_row(t: Table, vals: [Value]) -> Result<int, SqlError> {
+    var i = 0;
+    for c in t.cols {
+        if (c.not_null && is_null(vals[i])) {
+            return err(
+                "23502",
+                "null value in column \"${c.name}\" of relation \"${t.name}\" violates not-null constraint"
+            );
+        }
+        i = i + 1;
+    }
+    Result.Ok(0)
+}
+
+fn returning(b: Binder, t: Table, items: [SelItem]) -> Result<([BExpr], [string], [Ty]), SqlError> {
+    bind_items(b, items, table_cols(t, t.name))
+}
+
+pub fn insert(b: Binder, ins: Insert) -> Result<Outcome, SqlError> {
+    let t = table(b.db, ins.table)?;
+    let ctx = ctx_of(b);
+    var targets: [int] = [];
+    if (ins.columns.len() == 0) {
+        for i in 0..t.cols.len() {
+            targets.push(i);
+        }
+    } else {
+        for name in ins.columns {
+            match (col_index(t, name)) {
+                Option.Some(i) => {
+                    if (targets.contains(i)) {
+                        return err("42701", "column \"${name}\" specified more than once");
+                    }
+                    targets.push(i);
+                },
+                Option.None => {
+                    return err(
+                        "42703",
+                        "column \"${name}\" of relation \"${t.name}\" does not exist"
+                    );
+                },
+            }
+        }
+    }
+    let defs = defaults(b, t)?;
+    let (rets, names, tys) = returning(b, t, ins.returning)?;
+    // the new rows, each a full row of the table
+    var news: [[Value]] = [];
+    if (ins.query.len() > 0) {
+        let plan = bind_select(b, ins.query[0])?;
+        if (plan.tys.len() > targets.len()) {
+            return err("42601", "INSERT has more expressions than target columns");
+        }
+        // the select's types must be assignable to the columns
+        var k = 0;
+        for ty in plan.tys {
+            assign(b, BExpr.Const(Value.Null), ty, t.cols[targets[k]], t.name)?;
+            k = k + 1;
+        }
+        for r in run(plan, ctx)? {
+            var vals: [Value] = [];
+            for i in 0..t.cols.len() {
+                match (targets.position(i)) {
+                    Option.Some(k) => {
+                        if (k < r.len()) {
+                            vals.push(cast(r[k], t.cols[i].ty)?);
+                        } else {
+                            vals.push(default_value(t, i, defs, ctx)?);
+                        }
+                    },
+                    Option.None => vals.push(default_value(t, i, defs, ctx)?),
+                }
+            }
+            news.push(vals);
+        }
+    } else {
+        for row in ins.rows {
+            if (row.len() > targets.len()) {
+                return err("42601", "INSERT has more expressions than target columns");
+            }
+            if (row.len() < targets.len() && ins.columns.len() > 0) {
+                return err("42601", "INSERT has more target columns than expressions");
+            }
+            var given: [Value] = [];
+            var k = 0;
+            for e in row {
+                let i = targets[k];
+                if (is_default_marker(e)) {
+                    given.push(default_value(t, i, defs, ctx)?);
+                } else {
+                    let (x, ty) = bind_expr(b, e, row_space([], "VALUES"))?;
+                    let y = assign(b, x, ty, t.cols[i], t.name)?;
+                    given.push(eval(y, [], ctx)?);
+                }
+                k = k + 1;
+            }
+            var vals: [Value] = [];
+            for i in 0..t.cols.len() {
+                match (targets.position(i)) {
+                    Option.Some(k) => {
+                        if (k < given.len()) {
+                            vals.push(given[k]);
+                        } else {
+                            vals.push(default_value(t, i, defs, ctx)?);
+                        }
+                    },
+                    Option.None => vals.push(default_value(t, i, defs, ctx)?),
+                }
+            }
+            news.push(vals);
+        }
+    }
+    var out: [[Value]] = [];
+    var count = 0;
+    for vals in news {
+        check_row(t, vals)?;
+        let id = t.next_id;
+        match (unique_violation(b.txn, t, id, vals)) {
+            Option.Some(ix) => {
+                if (ins.do_nothing) {
+                    continue;
+                }
+                return err("23505", "duplicate key value violates unique constraint \"${ix}\"");
+            },
+            Option.None => { },
+        }
+        t.next_id = id + 1;
+        tx_put(b.txn, t, id, vals);
+        count = count + 1;
+        if (rets.len() > 0) {
+            var o: [Value] = [];
+            for e in rets {
+                o.push(eval(e, vals, ctx)?);
+            }
+            out.push(o);
+        }
+    }
+    Result.Ok(Outcome { names: names, tys: tys, rows: out, count: count, has_rows: rets.len() > 0 })
+}
+
+// The rows a single-table WHERE selects, with their ids.
+fn matching(
+    b: Binder,
+    t: Table,
+    alias: string,
+    where_: [Expr]
+) -> Result<[(int, [Value])], SqlError> {
+    let cols = table_cols(t, alias);
+    var conds: [BExpr] = [];
+    if (where_.len() > 0) {
+        conds = conjuncts(bind_cond(b, where_[0], row_space(cols, "WHERE"), "WHERE")?);
+    }
+    let (access, rest) = single_access(b, t, conds);
+    let ctx = ctx_of(b);
+    var cands: [(int, [Value])] = [];
+    if (access.kind == "probe") {
+        var keys: [Value] = [];
+        var null_key = false;
+        for k in access.keys {
+            let v = eval(k, [], ctx)?;
+            if (is_null(v)) {
+                null_key = true;
+            }
+            keys.push(v);
+        }
+        if (!null_key) {
+            for ix in t.indexes {
+                if (ix.name == access.index) {
+                    cands = probe(b.txn, t, ix, row_key(keys));
+                }
+            }
+        }
+    } else {
+        cands = scan(b.txn, t);
+    }
+    var out: [(int, [Value])] = [];
+    for c in cands {
+        var ok = true;
+        for cond in rest {
+            if (!truth(eval(cond, c.1, ctx)?)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            out.push(c);
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn update(b: Binder, u: Update) -> Result<Outcome, SqlError> {
+    let t = table(b.db, u.table)?;
+    let alias = if (u.alias == "") { t.name } else { u.alias };
+    let cols = table_cols(t, alias);
+    let ctx = ctx_of(b);
+    let defs = defaults(b, t)?;
+    var sets: [(int, BExpr, bool)] = [];
+    for a in u.sets {
+        let i = match (col_index(t, a.column)) {
+            Option.Some(i) => i,
+            Option.None => {
+                return err(
+                    "42703",
+                    "column \"${a.column}\" of relation \"${t.name}\" does not exist"
+                );
+            },
+        };
+        if (is_default_marker(a.value)) {
+            sets.push((i, BExpr.Const(Value.Null), true));
+        } else {
+            let (x, ty) = bind_expr(b, a.value, row_space(cols, "UPDATE"))?;
+            sets.push((i, assign(b, x, ty, t.cols[i], t.name)?, false));
+        }
+    }
+    let (rets, names, tys) = bind_items(b, u.returning, cols)?;
+    let rows = matching(b, t, alias, u.where_)?;
+    // every new row is computed from the old ones before any is written
+    var news: [(int, [Value])] = [];
+    for (id, old) in rows {
+        var vals: [Value] = [] + old;
+        for s in sets {
+            vals[s.0] = if (s.2) {
+                default_value(t, s.0, defs, ctx)?
+            } else {
+                eval(s.1, old, ctx)?
+            };
+        }
+        check_row(t, vals)?;
+        news.push((id, vals));
+    }
+    for (id, vals) in news {
+        tx_put(b.txn, t, id, vals);
+    }
+    var out: [[Value]] = [];
+    for (id, vals) in news {
+        match (unique_violation(b.txn, t, id, vals)) {
+            Option.Some(ix) => {
+                return err("23505", "duplicate key value violates unique constraint \"${ix}\"");
+            },
+            Option.None => { },
+        }
+        if (rets.len() > 0) {
+            var o: [Value] = [];
+            for e in rets {
+                o.push(eval(e, vals, ctx)?);
+            }
+            out.push(o);
+        }
+    }
+    Result.Ok(
+        Outcome { names: names, tys: tys, rows: out, count: news.len(), has_rows: rets.len() > 0 }
+    )
+}
+
+pub fn delete(b: Binder, d: Delete) -> Result<Outcome, SqlError> {
+    let t = table(b.db, d.table)?;
+    let alias = if (d.alias == "") { t.name } else { d.alias };
+    let cols = table_cols(t, alias);
+    let ctx = ctx_of(b);
+    let (rets, names, tys) = bind_items(b, d.returning, cols)?;
+    let rows = matching(b, t, alias, d.where_)?;
+    var out: [[Value]] = [];
+    for (id, old) in rows {
+        tx_delete(b.txn, t, id);
+        if (rets.len() > 0) {
+            var o: [Value] = [];
+            for e in rets {
+                o.push(eval(e, old, ctx)?);
+            }
+            out.push(o);
+        }
+    }
+    Result.Ok(
+        Outcome { names: names, tys: tys, rows: out, count: rows.len(), has_rows: rets.len() > 0 }
+    )
+}
+
+// ---- schema
+
+/// CREATE TABLE as the log stores it (and as a snapshot re-creates it).
+pub fn table_sql(t: Table) -> string {
+    var parts: [string] = [];
+    var i = 0;
+    for c in t.cols {
+        var s = "\"${c.name.replace("\"", "\"\"")}\" ${if (c.serial) { "bigserial" } else { ty_name(c.ty) }}";
+        if (c.not_null && !c.serial) {
+            s = s + " NOT NULL";
+        }
+        if (c.default_sql != "") {
+            s = s + " DEFAULT " + c.default_sql;
+        }
+        for ix in t.indexes {
+            if (ix.constraint && ix.cols.len() == 1 && ix.cols[0] == i) {
+                s = s + if (ix.name.ends_with("_pkey")) { " PRIMARY KEY" } else { " UNIQUE" };
+            }
+        }
+        parts.push(s);
+        i = i + 1;
+    }
+    "CREATE TABLE \"${t.name.replace("\"", "\"\"")}\" (${join(parts, ", ")})"
+}
+
+pub fn index_sql(t: Table, ix: Index) -> string {
+    var cols: [string] = [];
+    for c in ix.cols {
+        cols.push("\"${t.cols[c].name}\"");
+    }
+    "CREATE ${if (ix.unique) { "UNIQUE " } else { "" }}INDEX \"${ix.name}\" ON \"${t.name}\" (${join(cols, ", ")})"
+}
+
+/// Creates a table. Ok("") when IF NOT EXISTS found it already there (the notice to send back).
+pub fn create_table(db: Db, c: CreateTable, b: Binder) -> Result<string, SqlError> {
+    if (db.tables.contains_key(c.name)) {
+        if (c.if_not_exists) {
+            return Result.Ok("relation \"${c.name}\" already exists, skipping");
+        }
+        return err("42P07", "relation \"${c.name}\" already exists");
+    }
+    if (c.columns.len() == 0) {
+        return err("0A000", "a table needs at least one column");
+    }
+    var cols: [Column] = [];
+    var names: [string] = [];
+    var primaries = 0;
+    for d in c.columns {
+        if (names.contains(d.name)) {
+            return err("42701", "column \"${d.name}\" specified more than once");
+        }
+        names.push(d.name);
+        if (d.primary) {
+            primaries = primaries + 1;
+        }
+        var default_sql = "";
+        if (d.default.len() > 0) {
+            default_sql = sql_of(d.default[0]);
+            // the default must make sense for the column
+            let col = Column {
+                name: d.name,
+                ty: d.ty,
+                not_null: d.not_null,
+                default_sql: "",
+                serial: false
+            };
+            let (x, ty) = bind_expr(b, d.default[0], row_space([], "DEFAULT expressions"))?;
+            assign(b, x, ty, col, c.name)?;
+        }
+        if (d.serial && !same_ty(d.ty, Ty.Int)) {
+            return err("42601", "identity column type must be an integer");
+        }
+        cols.push(
+            Column {
+                name: d.name,
+                ty: d.ty,
+                not_null: d.not_null,
+                default_sql: default_sql,
+                serial: d.serial
+            }
+        );
+    }
+    if (primaries > 1) {
+        return err("42P16", "multiple primary keys for table \"${c.name}\" are not allowed");
+    }
+    var serial_next: [int] = [];
+    for _ in cols {
+        serial_next.push(1);
+    }
+    let t = Table {
+        name: c.name,
+        gen: db.next_gen,
+        cols: cols,
+        rows: Map.new(),
+        next_id: 1,
+        serial_next: serial_next,
+        indexes: []
+    };
+    db.next_gen = db.next_gen + 1;
+    var i = 0;
+    for d in c.columns {
+        if (d.primary || d.unique) {
+            let name = if (d.primary) { "${c.name}_pkey" } else { "${c.name}_${d.name}_key" };
+            if (index_owner(db, name) != "") {
+                return err("42P07", "relation \"${name}\" already exists");
+            }
+            build_index(
+                t,
+                Index { name: name, cols: [i], unique: true, constraint: true, map: Map.new() }
+            )?;
+        }
+        i = i + 1;
+    }
+    db.tables.insert(c.name, t);
+    Result.Ok("")
+}
+
+/// The table that has an index of that name ("" when none).
+pub fn index_owner(db: Db, name: string) -> string {
+    for (tn, t) in db.tables {
+        for ix in t.indexes {
+            if (ix.name == name) {
+                return tn;
+            }
+        }
+    }
+    ""
+}
+
+pub fn drop_table(db: Db, name: string, if_exists: bool) -> Result<string, SqlError> {
+    if (!db.tables.contains_key(name)) {
+        if (if_exists) {
+            return Result.Ok("table \"${name}\" does not exist, skipping");
+        }
+        return err("42P01", "table \"${name}\" does not exist");
+    }
+    db.tables.remove(name);
+    Result.Ok("")
+}
+
+pub fn create_index(db: Db, c: CreateIndex) -> Result<string, SqlError> {
+    let t = table(db, c.table)?;
+    if (index_owner(db, c.name) != "" || db.tables.contains_key(c.name)) {
+        if (c.if_not_exists) {
+            return Result.Ok("relation \"${c.name}\" already exists, skipping");
+        }
+        return err("42P07", "relation \"${c.name}\" already exists");
+    }
+    var cols: [int] = [];
+    for name in c.columns {
+        match (col_index(t, name)) {
+            Option.Some(i) => cols.push(i),
+            Option.None => return err("42703", "column \"${name}\" does not exist"),
+        }
+    }
+    build_index(
+        t,
+        Index { name: c.name, cols: cols, unique: c.unique, constraint: false, map: Map.new() }
+    )?;
+    Result.Ok("")
+}
+
+pub fn drop_index(db: Db, name: string, if_exists: bool) -> Result<string, SqlError> {
+    let owner = index_owner(db, name);
+    if (owner == "") {
+        if (if_exists) {
+            return Result.Ok("index \"${name}\" does not exist, skipping");
+        }
+        return err("42704", "index \"${name}\" does not exist");
+    }
+    let t = table(db, owner)?;
+    var kept: [Index] = [];
+    for ix in t.indexes {
+        if (ix.name == name) {
+            if (ix.constraint) {
+                return err(
+                    "2BP01",
+                    "cannot drop index ${name} because constraint ${name} on table ${owner} requires it"
+                );
+            }
+        } else {
+            kept.push(ix);
+        }
+    }
+    t.indexes = kept;
+    Result.Ok("")
+}

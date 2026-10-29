@@ -1,0 +1,754 @@
+//! The engine: one fiber owns the database and runs every statement, in arrival order.
+//!
+//! Each connection is a session. Outside BEGIN a statement is its own transaction; inside, its
+//! writes stay private to the session until COMMIT, which checks them against what committed in
+//! the meantime (a row someone else changed first is a serialization failure) and applies them.
+//! A commit is answered by the log writer, after its record is synced.
+
+import std/fs;
+from value import Value, Ty, SqlError, err, ty_name;
+from ast import Stmt, Select, SelItem;
+from catalog import Db, Txn, Table, Change, new_db, new_txn, validate, apply, put_committed, table;
+from plan import Plan, Source, BExpr;
+from bind import Binder, new_binder, bind_select, bind_items, table_cols;
+from exec import Ctx, run;
+from dml import
+    Outcome,
+    insert,
+    update,
+    delete,
+    create_table,
+    drop_table,
+    create_index,
+    drop_index,
+    table_sql,
+    index_sql;
+from reply import Reply, failure, done;
+from parser import parse_one;
+import wal;
+from wal import WalMsg, Record;
+
+pub enum Req {
+    Run(int, Stmt, [Value], Channel<Reply>),
+    Describe(int, Stmt, Channel<Desc>),
+    Close(int),
+    /// A statement failed before reaching the engine (a syntax error): the open transaction fails.
+    Fail(int),
+    Stats(Channel<Stats>),
+    Stop(Channel<int>),
+}
+
+/// The result columns of a statement, for the extended protocol's Describe.
+pub struct Desc {
+    names: [string],
+    tys: [Ty],
+    has_rows: bool,
+    error: [SqlError],
+}
+
+pub struct Stats {
+    tables: int,
+    rows: int,
+    sessions: int,
+    open_txns: int,
+    commits: int,
+    conflicts: int,
+    log_bytes: int,
+    generation: int,
+}
+
+struct Engine {
+    db: Db,
+    sessions: Map<int, Txn>,
+    log: Channel<WalMsg>,
+    log_bytes: int,
+    checkpoint_bytes: int,
+    gen: int,
+    commits: int,
+    conflicts: int,
+    connected: Map<int, bool>,
+}
+
+pub struct Started {
+    inbox: Channel<Req>,
+    /// What recovery had to say (a torn log tail it cut, for instance).
+    notes: [string],
+}
+
+/// Recovers the database in `dir` and starts the engine and its log writer.
+///
+/// Recovery runs inside the engine's own fiber: a database built in the caller's fiber and handed
+/// to `spawn` would be deep-copied into the new fiber's heap, and the copy left behind doubled the
+/// resident memory after a restart.
+pub fn start(dir: string, checkpoint_bytes: int) -> Result<Started, string> {
+    fs.mkdir(dir)?;
+    let inbox: Channel<Req> = Channel.new();
+    let ready: Channel<Result<[string], string>> = Channel.bounded(1);
+    spawn(fn() {
+        boot(dir, checkpoint_bytes, inbox, ready);
+    });
+    match (recv(ready)) {
+        Option.Some(Result.Ok(notes)) => Result.Ok(Started { inbox: inbox, notes: notes }),
+        Option.Some(Result.Err(e)) => Result.Err(e),
+        Option.None => Result.Err("the engine stopped while starting"),
+    }
+}
+
+// The values sent on `ready` are annotated lets: a Result literal sent straight into a channel does
+// not compile natively (E0282, finding #280).
+fn boot(
+    dir: string,
+    checkpoint_bytes: int,
+    inbox: Channel<Req>,
+    ready: Channel<Result<[string], string>>
+) {
+    let (db, gen, notes) = match (recover(dir)) {
+        Result.Ok(x) => x,
+        Result.Err(e) => {
+            let failed: Result<[string], string> = Result.Err(e);
+            send(ready, failed);
+            return;
+        },
+    };
+    let w = match (wal.open_log(dir, gen)) {
+        Result.Ok(w) => w,
+        Result.Err(e) => {
+            let failed: Result<[string], string> = Result.Err(e);
+            send(ready, failed);
+            return;
+        },
+    };
+    let log: Channel<WalMsg> = Channel.new();
+    let size = w.size;
+    spawn(fn() {
+        wal.writer(
+            w,
+            log,
+            failure(SqlError { code: "58030", message: "could not write to the log" }, "I")
+        );
+    });
+    let started: Result<[string], string> = Result.Ok(notes);
+    send(ready, started);
+    serve(db, gen, size, checkpoint_bytes, log, inbox);
+}
+
+/// Stops the engine after the statements already queued; the log is closed when it returns.
+pub fn stop(inbox: Channel<Req>) {
+    let done_ch: Channel<int> = Channel.bounded(1);
+    send(inbox, Req.Stop(done_ch));
+    recv(done_ch);
+}
+
+fn serve(
+    db: Db,
+    gen: int,
+    log_bytes: int,
+    checkpoint_bytes: int,
+    log: Channel<WalMsg>,
+    inbox: Channel<Req>
+) {
+    let eng = Engine {
+        db: db,
+        sessions: Map.new(),
+        log: log,
+        log_bytes: log_bytes,
+        checkpoint_bytes: checkpoint_bytes,
+        gen: gen,
+        commits: 0,
+        conflicts: 0,
+        connected: Map.new()
+    };
+    while (true) {
+        let m = match (recv(inbox)) {
+            Option.Some(m) => m,
+            Option.None => break,
+        };
+        match (m) {
+            Req.Run(sid, stmt, params, reply) => {
+                eng.connected.insert(sid, true);
+                let (answer, record) = run_stmt(eng, sid, stmt, params);
+                if (record.len() == 0) {
+                    send(reply, answer);
+                } else {
+                    send(eng.log, WalMsg.Append(record, reply, answer));
+                    eng.log_bytes = eng.log_bytes + record.len();
+                    if (eng.checkpoint_bytes > 0 && eng.log_bytes >= eng.checkpoint_bytes) {
+                        eng.gen = eng.gen + 1;
+                        send(eng.log, WalMsg.Checkpoint(eng.gen, snapshot(eng.db)));
+                        eng.log_bytes = 0;
+                    }
+                }
+            },
+            Req.Describe(sid, stmt, reply) => send(reply, describe(eng, sid, stmt)),
+            Req.Fail(sid) => {
+                match (eng.sessions.get(sid)) {
+                    Option.Some(t) => t.failed = true,
+                    Option.None => { },
+                }
+            },
+            Req.Close(sid) => {
+                eng.sessions.remove(sid);
+                eng.connected.remove(sid);
+            },
+            Req.Stats(reply) => {
+                var rows = 0;
+                for (_, t) in eng.db.tables {
+                    rows = rows + t.rows.len();
+                }
+                send(
+                    reply,
+                    Stats {
+                        tables: eng.db.tables.len(),
+                        rows: rows,
+                        sessions: eng.connected.len(),
+                        open_txns: eng.sessions.len(),
+                        commits: eng.commits,
+                        conflicts: eng.conflicts,
+                        log_bytes: eng.log_bytes,
+                        generation: eng.gen
+                    }
+                );
+            },
+            Req.Stop(reply) => {
+                let w: Channel<int> = Channel.bounded(1);
+                send(eng.log, WalMsg.Stop(w));
+                recv(w);
+                send(reply, 0);
+                return;
+            },
+        }
+    }
+}
+
+fn status(eng: Engine, sid: int) -> string {
+    match (eng.sessions.get(sid)) {
+        Option.Some(t) => if (t.failed) { "E" } else { "T" },
+        Option.None => "I",
+    }
+}
+
+fn with_notice(r: Reply, notice: string) -> Reply {
+    if (notice != "") {
+        r.notices.push(notice);
+    }
+    r
+}
+
+fn no_record() -> bytes {
+    bytes_of([])
+}
+
+/// Runs one statement: the answer, and the log record to sync before sending it (empty = none).
+fn run_stmt(eng: Engine, sid: int, stmt: Stmt, params: [Value]) -> (Reply, bytes) {
+    match (stmt) {
+        Stmt.Begin => {
+            if (eng.sessions.contains_key(sid)) {
+                return (
+                    with_notice(
+                        done("BEGIN", status(eng, sid)),
+                        "there is already a transaction in progress"
+                    ),
+                    no_record()
+                );
+            }
+            eng.sessions.insert(sid, new_txn(eng.db, true));
+            (done("BEGIN", "T"), no_record())
+        },
+        Stmt.Commit => {
+            match (eng.sessions.get(sid)) {
+                Option.None => (
+                    with_notice(done("COMMIT", "I"), "there is no transaction in progress"),
+                    no_record()
+                ),
+                Option.Some(txn) => {
+                    eng.sessions.remove(sid);
+                    if (txn.failed) {
+                        return (done("ROLLBACK", "I"), no_record());
+                    }
+                    commit(eng, txn, done("COMMIT", "I"))
+                },
+            }
+        },
+        Stmt.Rollback => {
+            if (eng.sessions.contains_key(sid)) {
+                eng.sessions.remove(sid);
+                (done("ROLLBACK", "I"), no_record())
+            } else {
+                (
+                    with_notice(done("ROLLBACK", "I"), "there is no transaction in progress"),
+                    no_record()
+                )
+            }
+        },
+        Stmt.Empty => (done("", status(eng, sid)), no_record()),
+        _ => {
+            match (eng.sessions.get(sid)) {
+                Option.Some(txn) => {
+                    if (txn.failed) {
+                        return (
+                            failure(
+                                SqlError {
+                                    code: "25P02",
+                                    message: "current transaction is aborted, commands ignored until end of transaction block"
+                                },
+                                "E"
+                            ),
+                            no_record()
+                        );
+                    }
+                },
+                Option.None => { },
+            }
+            match (stmt) {
+                Stmt.CreateTable(_) => schema(eng, sid, stmt),
+                Stmt.DropTable(_, _) => schema(eng, sid, stmt),
+                Stmt.CreateIndex(_) => schema(eng, sid, stmt),
+                Stmt.DropIndex(_, _) => schema(eng, sid, stmt),
+                Stmt.Set(_, _) => (done("SET", status(eng, sid)), no_record()),
+                Stmt.Show(name) => (show(name, status(eng, sid)), no_record()),
+                _ => query(eng, sid, stmt, params),
+            }
+        },
+    }
+}
+
+fn show(name: string, st: string) -> Reply {
+    let v = match (name.to_lower()) {
+        "server_version" => "16.0",
+        "server_encoding" => "UTF8",
+        "client_encoding" => "UTF8",
+        "transaction_isolation" => "read committed",
+        "transaction.isolation" => "read committed",
+        "standard_conforming_strings" => "on",
+        "datestyle" => "ISO, MDY",
+        "timezone" => "UTC",
+        "integer_datetimes" => "on",
+        "max_identifier_length" => "63",
+        "search_path" => "public",
+        _ => {
+            return failure(
+                SqlError {
+                    code: "42704",
+                    message: "unrecognized configuration parameter \"${name}\""
+                },
+                st
+            );
+        },
+    };
+    Reply {
+        names: [name],
+        tys: [Ty.Text],
+        rows: [[Value.Text(v)]],
+        has_rows: true,
+        tag: "SHOW",
+        error: [],
+        notices: [],
+        status: st
+    }
+}
+
+fn commit(eng: Engine, txn: Txn, answer: Reply) -> (Reply, bytes) {
+    match (validate(eng.db, txn)) {
+        Result.Ok(_) => { },
+        Result.Err(e) => {
+            if (e.code == "40001") {
+                eng.conflicts = eng.conflicts + 1;
+            }
+            return (failure(e, "I"), no_record());
+        },
+    }
+    let changes = apply(eng.db, txn);
+    if (changes.len() == 0) {
+        return (answer, no_record());
+    }
+    eng.commits = eng.commits + 1;
+    (answer, wal.encode(Record.Changes(changes)))
+}
+
+// The fail path of a statement: inside BEGIN the transaction is now failed; outside it is gone.
+fn failed_stmt(eng: Engine, sid: int, e: SqlError) -> (Reply, bytes) {
+    match (eng.sessions.get(sid)) {
+        Option.Some(txn) => {
+            txn.failed = true;
+            (failure(e, "E"), no_record())
+        },
+        Option.None => (failure(e, "I"), no_record()),
+    }
+}
+
+fn query(eng: Engine, sid: int, stmt: Stmt, params: [Value]) -> (Reply, bytes) {
+    let explicit = eng.sessions.get(sid);
+    let txn = match (explicit) {
+        Option.Some(t) => t,
+        Option.None => new_txn(eng.db, false),
+    };
+    let b = new_binder(eng.db, txn, params, true);
+    let result = match (stmt) {
+        Stmt.Select(s) => select(b, s),
+        Stmt.Explain(s) => explain(b, s),
+        Stmt.Insert(i) => insert(b, i),
+        Stmt.Update(u) => update(b, u),
+        Stmt.Delete(d) => delete(b, d),
+        _ => err("0A000", "statement not supported"),
+    };
+    let out = match (result) {
+        Result.Ok(o) => o,
+        Result.Err(e) => return failed_stmt(eng, sid, e),
+    };
+    let tag = match (stmt) {
+        Stmt.Select(_) => "SELECT ${out.rows.len()}",
+        Stmt.Explain(_) => "EXPLAIN",
+        Stmt.Insert(_) => "INSERT 0 ${out.count}",
+        Stmt.Update(_) => "UPDATE ${out.count}",
+        _ => "DELETE ${out.count}",
+    };
+    let st = if (explicit.is_some()) { "T" } else { "I" };
+    let answer = Reply {
+        names: out.names,
+        tys: out.tys,
+        rows: out.rows,
+        has_rows: out.has_rows,
+        tag: tag,
+        error: [],
+        notices: [],
+        status: st
+    };
+    if (explicit.is_some() || txn.writes == 0) {
+        return (answer, no_record());
+    }
+    commit(eng, txn, answer)
+}
+
+fn select(b: Binder, s: Select) -> Result<Outcome, SqlError> {
+    let plan = bind_select(b, s)?;
+    let rows = run(plan, Ctx { db: b.db, txn: b.txn, params: b.params, outer: [] })?;
+    Result.Ok(
+        Outcome { names: plan.names, tys: plan.tys, rows: rows, count: rows.len(), has_rows: true }
+    )
+}
+
+// ---- schema statements: outside a transaction block, applied at once, logged as SQL
+
+fn schema(eng: Engine, sid: int, stmt: Stmt) -> (Reply, bytes) {
+    if (eng.sessions.contains_key(sid)) {
+        return failed_stmt(
+            eng,
+            sid,
+            SqlError {
+                code: "25001",
+                message: "raysql runs CREATE and DROP outside a transaction block only"
+            }
+        );
+    }
+    let b = new_binder(eng.db, new_txn(eng.db, false), [], true);
+    let result = apply_schema(eng.db, stmt, b);
+    match (result) {
+        Result.Ok((tag, notice, sql)) => {
+            let r = with_notice(done(tag, "I"), notice);
+            if (sql == "") {
+                (r, no_record())
+            } else {
+                (r, wal.encode(Record.Ddl(sql)))
+            }
+        },
+        Result.Err(e) => (failure(e, "I"), no_record()),
+    }
+}
+
+/// Applies a schema statement: its tag, a notice ("" = none), and the SQL to log ("" = nothing
+/// changed).
+fn apply_schema(db: Db, stmt: Stmt, b: Binder) -> Result<(string, string, string), SqlError> {
+    match (stmt) {
+        Stmt.CreateTable(c) => {
+            let notice = create_table(db, c, b)?;
+            let sql = if (notice == "") { table_sql(table(db, c.name)?) } else { "" };
+            Result.Ok(("CREATE TABLE", notice, sql))
+        },
+        Stmt.DropTable(name, if_exists) => {
+            let notice = drop_table(db, name, if_exists)?;
+            let sql = if (notice == "") {
+                "DROP TABLE \"${name.replace("\"", "\"\"")}\""
+            } else {
+                ""
+            };
+            Result.Ok(("DROP TABLE", notice, sql))
+        },
+        Stmt.CreateIndex(c) => {
+            let notice = create_index(db, c)?;
+            var sql = "";
+            if (notice == "") {
+                let t = table(db, c.table)?;
+                sql = index_sql(t, t.indexes[t.indexes.len() - 1]);
+            }
+            Result.Ok(("CREATE INDEX", notice, sql))
+        },
+        Stmt.DropIndex(name, if_exists) => {
+            let notice = drop_index(db, name, if_exists)?;
+            let sql = if (notice == "") { "DROP INDEX \"${name}\"" } else { "" };
+            Result.Ok(("DROP INDEX", notice, sql))
+        },
+        _ => err("0A000", "not a schema statement"),
+    }
+}
+
+// ---- Describe
+
+fn describe(eng: Engine, sid: int, stmt: Stmt) -> Desc {
+    let txn = match (eng.sessions.get(sid)) {
+        Option.Some(t) => t,
+        Option.None => new_txn(eng.db, false),
+    };
+    let b = new_binder(eng.db, txn, [], false);
+    let r = match (stmt) {
+        Stmt.Select(s) => {
+            match (bind_select(b, s)) {
+                Result.Ok(p) => Result.Ok((p.names, p.tys, true)),
+                Result.Err(e) => Result.Err(e),
+            }
+        },
+        Stmt.Insert(i) => returning_desc(b, i.table, i.returning),
+        Stmt.Update(u) => returning_desc(b, u.table, u.returning),
+        Stmt.Delete(d) => returning_desc(b, d.table, d.returning),
+        Stmt.Show(name) => Result.Ok(([name], [Ty.Text], true)),
+        Stmt.Explain(_) => Result.Ok((["QUERY PLAN"], [Ty.Text], true)),
+        _ => Result.Ok(([], [], false)),
+    };
+    match (r) {
+        Result.Ok((names, tys, has)) => Desc { names: names, tys: tys, has_rows: has, error: [] },
+        Result.Err(e) => Desc { names: [], tys: [], has_rows: false, error: [e] },
+    }
+}
+
+fn returning_desc(
+    b: Binder,
+    name: string,
+    items: [SelItem]
+) -> Result<([string], [Ty], bool), SqlError> {
+    if (items.len() == 0) {
+        return Result.Ok(([], [], false));
+    }
+    let t = table(b.db, name)?;
+    let (_, names, tys) = bind_items(b, items, table_cols(t, t.name))?;
+    Result.Ok((names, tys, true))
+}
+
+// ---- EXPLAIN
+
+fn explain(b: Binder, s: Select) -> Result<Outcome, SqlError> {
+    let plan = bind_select(b, s)?;
+    var lines: [string] = [];
+    explain_plan(plan, 0, lines);
+    var rows: [[Value]] = [];
+    for l in lines {
+        rows.push([Value.Text(l)]);
+    }
+    Result.Ok(
+        Outcome {
+            names: ["QUERY PLAN"],
+            tys: [Ty.Text],
+            rows: rows,
+            count: rows.len(),
+            has_rows: true
+        }
+    )
+}
+
+fn explain_plan(p: Plan, depth: int, out: [string]) {
+    let pad = "  ".repeat(depth);
+    if (p.limit.len() > 0 || p.offset.len() > 0) {
+        out.push(pad + "Limit");
+    }
+    if (p.order.len() > 0 || p.order_pos.len() > 0) {
+        out.push(pad + "Sort");
+    }
+    if (p.distinct) {
+        out.push(pad + "Unique");
+    }
+    if (p.grouped) {
+        out.push(pad + if (p.group_keys.len() > 0) { "HashAggregate" } else { "Aggregate" });
+    }
+    if (p.where_.len() > 0) {
+        out.push(pad + "Filter (${p.where_.len()} condition(s), per row subquery)");
+    }
+    var i = 0;
+    for s in p.sources {
+        var line = if (s.sub.len() > 0) {
+            "Subquery Scan"
+        } else if (s.access.kind == "probe") {
+            "Index Scan using ${s.access.index} on ${s.table}"
+        } else {
+            "Seq Scan on ${s.table}"
+        };
+        if (i > 0) {
+            let how = if (s.access.kind == "hash") {
+                "Hash Join"
+            } else if (s.access.kind == "probe") {
+                "Nested Loop (index)"
+            } else {
+                "Nested Loop"
+            };
+            line = "${how} ${if (s.join == "left") { "Left" } else { "Inner" }}: " + line;
+        }
+        if (s.filter.len() > 0) {
+            line = line + " (filter: ${s.filter.len()})";
+        }
+        if (s.on.len() > 0) {
+            line = line + " (join filter: ${s.on.len()})";
+        }
+        out.push(pad + "-> " + line);
+        if (s.sub.len() > 0) {
+            explain_plan(s.sub[0], depth + 2, out);
+        }
+        i = i + 1;
+    }
+    if (p.set_op != "") {
+        out.push(pad + "${p.set_op.to_upper()}${if (p.set_all) { " ALL" } else { "" }}");
+        explain_plan(p.rhs[0], depth + 1, out);
+    }
+}
+
+// ---- recovery and snapshots
+
+/// Loads the newest snapshot and replays the logs after it.
+fn recover(dir: string) -> Result<(Db, int, [string]), string> {
+    var notes: [string] = [];
+    let db = new_db();
+    let snaps = wal.generations(dir, "snap-", ".db")?;
+    let gen = if (snaps.len() > 0) { snaps[snaps.len() - 1] } else { 0 };
+    if (snaps.len() > 0) {
+        let path = wal.snap_path(dir, gen);
+        let (_, stop) = replay_file(db, fs.read_file_bytes(path)?)?;
+        if (stop != "") {
+            return Result.Err("${path}: ${stop}");
+        }
+    }
+    let logs = wal.generations(dir, "wal-", ".log")?.filter(fn(g: int) -> bool { g >= gen });
+    var i = 0;
+    for g in logs {
+        let path = wal.wal_path(dir, g);
+        let b = fs.read_file_bytes(path)?;
+        let (used, stop) = replay_file(db, b)?;
+        if (stop != "") {
+            if (i < logs.len() - 1) {
+                return Result.Err("${path}: ${stop}, and newer logs follow it");
+            }
+            // the tail of the last log was being written when the process died: cut it
+            let tmp = path + ".tmp";
+            let h = fs.open(tmp, "w")?;
+            fs.write_bytes(h, b.sub_bytes(0, used))?;
+            fs.sync(h)?;
+            close(h);
+            fs.rename(tmp, path)?;
+            notes.push("${path}: cut ${b.len() - used} byte(s) after ${stop}");
+        }
+        i = i + 1;
+    }
+    // older generations are leftovers of a checkpoint that died before cleaning up
+    for g in wal.generations(dir, "wal-", ".log")? {
+        if (g < gen) {
+            fs.remove_file(wal.wal_path(dir, g));
+        }
+    }
+    for g in snaps {
+        if (g < gen) {
+            fs.remove_file(wal.snap_path(dir, g));
+        }
+    }
+    let last = if (logs.len() > 0) { logs[logs.len() - 1] } else { gen };
+    Result.Ok((db, if (last > gen) { last } else { gen }, notes))
+}
+
+// Applies the records of a file one by one (not decoded all first: a whole log in memory twice
+// doubled the peak). How far it got, and why it stopped ("" = the end).
+fn replay_file(db: Db, b: bytes) -> Result<(int, string), string> {
+    var pos = 0;
+    while (true) {
+        match (wal.decode_at(b, pos)) {
+            Result.Ok(Option.Some((rec, next))) => {
+                replay(db, rec)?;
+                pos = next;
+            },
+            Result.Ok(Option.None) => return Result.Ok((pos, "")),
+            Result.Err(why) => return Result.Ok((pos, why)),
+        }
+    }
+}
+
+fn replay(db: Db, r: Record) -> Result<int, string> {
+    match (r) {
+        Record.Changes(cs) => {
+            db.version = db.version + 1;
+            for c in cs {
+                match (c) {
+                    Change.Put(name, id, vals) => {
+                        let t = match (db.tables.get(name)) {
+                            Option.Some(t) => t,
+                            Option.None => return Result.Err("the log writes a row into a missing table ${name}"),
+                        };
+                        put_committed(t, id, vals, false, db.version);
+                    },
+                    Change.Del(name, id) => {
+                        match (db.tables.get(name)) {
+                            Option.Some(t) => put_committed(t, id, [], true, db.version),
+                            Option.None => return Result.Err("the log deletes a row of a missing table ${name}"),
+                        }
+                    },
+                }
+            }
+        },
+        Record.Ddl(sql) => {
+            let stmt = match (parse_one(sql)) {
+                Result.Ok(s) => s,
+                Result.Err(e) => return Result.Err("the log holds unreadable SQL (${e.message}): ${sql}"),
+            };
+            let b = new_binder(db, new_txn(db, false), [], true);
+            match (apply_schema(db, stmt, b)) {
+                Result.Ok(_) => { },
+                Result.Err(e) => return Result.Err("replaying ${sql}: ${e.message}"),
+            }
+        },
+        Record.Serial(name, col, next) => {
+            match (db.tables.get(name)) {
+                Option.Some(t) => {
+                    if (col < t.serial_next.len() && next > t.serial_next[col]) {
+                        t.serial_next[col] = next;
+                    }
+                },
+                Option.None => { },
+            }
+        },
+    }
+    Result.Ok(0)
+}
+
+/// The whole database as log records: each table's schema, its serial counters, its rows.
+fn snapshot(db: Db) -> bytes {
+    var parts: [bytes] = [];
+    for (name, t) in db.tables {
+        parts.push(wal.encode(Record.Ddl(table_sql(t))));
+        for ix in t.indexes {
+            if (!ix.constraint) {
+                parts.push(wal.encode(Record.Ddl(index_sql(t, ix))));
+            }
+        }
+        var i = 0;
+        for c in t.cols {
+            if (c.serial) {
+                parts.push(wal.encode(Record.Serial(name, i, t.serial_next[i])));
+            }
+            i = i + 1;
+        }
+        var batch: [Change] = [];
+        for (id, r) in t.rows {
+            batch.push(Change.Put(name, id, r.vals));
+            if (batch.len() == 1000) {
+                parts.push(wal.encode(Record.Changes(batch)));
+                batch = [];
+            }
+        }
+        if (batch.len() > 0) {
+            parts.push(wal.encode(Record.Changes(batch)));
+        }
+    }
+    bytes_concat(parts)
+}

@@ -1,0 +1,383 @@
+//! The log on disk and the fiber that writes it.
+//!
+//! A record is `u32 len, u32 crc32, payload` (big-endian; the crc covers the payload). The payload
+//! is one commit's changes, one schema statement as SQL, or a serial column's next value. A
+//! snapshot is the same records: the schema, then the rows.
+//!
+//! Files: `snap-N.db` holds the database as it was when log `wal-N.log` started. A checkpoint
+//! writes `snap-N+1.db` (temporary file, sync, rename), starts `wal-N+1.log` and removes the
+//! older pair.
+
+import std/fs;
+import std/math;
+import std/inflate;
+import std/collections/bytesbuilder as bb;
+from value import Value;
+from catalog import Change;
+from reply import Reply;
+
+pub enum Record {
+    Changes([Change]),
+    Ddl(string),
+    /// table, column position, next value
+    Serial(string, int, int),
+}
+
+pub const MAX_RECORD: int = 256 * 1024 * 1024;
+
+fn put_u(b: bb.BytesBuilder, n: int, width: int) {
+    var i = width - 1;
+    while (i >= 0) {
+        bb.push_byte(b, (n >> (8 * i)) & 0xFF);
+        i = i - 1;
+    }
+}
+
+fn put_str(b: bb.BytesBuilder, s: string) {
+    let x = s.to_bytes();
+    put_u(b, x.len(), 4);
+    bb.push(b, x);
+}
+
+fn put_value(b: bb.BytesBuilder, v: Value) {
+    match (v) {
+        Value.Null => bb.push_byte(b, 0),
+        Value.Int(n) => {
+            bb.push_byte(b, 1);
+            put_u(b, n, 8);
+        },
+        Value.Real(f) => {
+            bb.push_byte(b, 2);
+            put_u(b, math.float_bits(f), 8);
+        },
+        Value.Text(s) => {
+            bb.push_byte(b, 3);
+            put_str(b, s);
+        },
+        Value.Bool(x) => {
+            bb.push_byte(b, 4);
+            bb.push_byte(b, if (x) { 1 } else { 0 });
+        },
+    }
+}
+
+pub fn encode(r: Record) -> bytes {
+    let body = bb.new();
+    match (r) {
+        Record.Changes(cs) => {
+            bb.push_byte(body, 1);
+            put_u(body, cs.len(), 4);
+            for c in cs {
+                match (c) {
+                    Change.Put(t, id, vals) => {
+                        bb.push_byte(body, 1);
+                        put_str(body, t);
+                        put_u(body, id, 8);
+                        put_u(body, vals.len(), 2);
+                        for v in vals {
+                            put_value(body, v);
+                        }
+                    },
+                    Change.Del(t, id) => {
+                        bb.push_byte(body, 2);
+                        put_str(body, t);
+                        put_u(body, id, 8);
+                    },
+                }
+            }
+        },
+        Record.Ddl(sql) => {
+            bb.push_byte(body, 2);
+            put_str(body, sql);
+        },
+        Record.Serial(t, col, next) => {
+            bb.push_byte(body, 3);
+            put_str(body, t);
+            put_u(body, col, 2);
+            put_u(body, next, 8);
+        },
+    }
+    let payload = bb.build(body);
+    let out = bb.new();
+    put_u(out, payload.len(), 4);
+    put_u(out, inflate.crc32(payload), 4);
+    bb.push(out, payload);
+    bb.build(out)
+}
+
+// A cursor over a payload; `bad` turns true when something runs past its end.
+struct Reader {
+    b: bytes,
+    pos: int,
+    bad: bool,
+}
+
+fn get_u(r: Reader, width: int) -> int {
+    if (r.pos + width > r.b.len()) {
+        r.bad = true;
+        return 0;
+    }
+    var n = 0;
+    for i in 0..width {
+        n = (n << 8) | r.b[r.pos + i];
+    }
+    r.pos = r.pos + width;
+    n
+}
+
+fn get_str(r: Reader) -> string {
+    let n = get_u(r, 4);
+    if (r.bad || r.pos + n > r.b.len()) {
+        r.bad = true;
+        return "";
+    }
+    let s = from_utf8(r.b.sub_bytes(r.pos, r.pos + n)).unwrap_or("");
+    r.pos = r.pos + n;
+    s
+}
+
+fn get_value(r: Reader) -> Value {
+    let tag = get_u(r, 1);
+    match (tag) {
+        0 => Value.Null,
+        1 => Value.Int(get_u(r, 8)),
+        2 => Value.Real(math.float_from_bits(get_u(r, 8))),
+        3 => Value.Text(get_str(r)),
+        4 => Value.Bool(get_u(r, 1) == 1),
+        _ => {
+            r.bad = true;
+            Value.Null
+        },
+    }
+}
+
+fn decode_payload(p: bytes) -> Option<Record> {
+    let r = Reader { b: p, pos: 0, bad: false };
+    let kind = get_u(r, 1);
+    let rec = match (kind) {
+        1 => {
+            let n = get_u(r, 4);
+            var cs: [Change] = [];
+            var i = 0;
+            while (i < n && !r.bad) {
+                let op = get_u(r, 1);
+                let t = get_str(r);
+                let id = get_u(r, 8);
+                if (op == 1) {
+                    let k = get_u(r, 2);
+                    var vals: [Value] = [];
+                    for _ in 0..k {
+                        vals.push(get_value(r));
+                    }
+                    cs.push(Change.Put(t, id, vals));
+                } else {
+                    cs.push(Change.Del(t, id));
+                }
+                i = i + 1;
+            }
+            Record.Changes(cs)
+        },
+        2 => Record.Ddl(get_str(r)),
+        3 => {
+            let t = get_str(r);
+            let col = get_u(r, 2);
+            Record.Serial(t, col, get_u(r, 8))
+        },
+        _ => return Option.None,
+    };
+    if (r.bad || r.pos != p.len()) {
+        return Option.None;
+    }
+    Option.Some(rec)
+}
+
+/// The whole records in `b`, how many bytes they took, and why decoding stopped ("" = clean end).
+pub struct Decoded {
+    records: [Record],
+    used: int,
+    stop: string,
+}
+
+/// The record at `pos` in `b`: Ok(Some((record, next position))), Ok(None) at a clean end, or
+/// Err(why it cannot be read) for a torn or damaged record.
+pub fn decode_at(b: bytes, pos: int) -> Result<Option<(Record, int)>, string> {
+    if (pos >= b.len()) {
+        return Result.Ok(Option.None);
+    }
+    if (pos + 8 > b.len()) {
+        return Result.Err("a torn header at byte ${pos}");
+    }
+    let r = Reader { b: b, pos: pos, bad: false };
+    let len = get_u(r, 4);
+    let crc = get_u(r, 4);
+    if (len < 1 || len > MAX_RECORD) {
+        return Result.Err("a bad length at byte ${pos}");
+    }
+    if (pos + 8 + len > b.len()) {
+        return Result.Err("a torn record at byte ${pos}");
+    }
+    let payload = b.sub_bytes(pos + 8, pos + 8 + len);
+    if (inflate.crc32(payload) != crc) {
+        return Result.Err("a crc mismatch at byte ${pos}");
+    }
+    match (decode_payload(payload)) {
+        Option.Some(rec) => Result.Ok(Option.Some((rec, pos + 8 + len))),
+        Option.None => Result.Err("an unreadable record at byte ${pos}"),
+    }
+}
+
+pub fn decode_all(b: bytes) -> Decoded {
+    var out: [Record] = [];
+    var pos = 0;
+    while (true) {
+        match (decode_at(b, pos)) {
+            Result.Ok(Option.Some((rec, next))) => {
+                out.push(rec);
+                pos = next;
+            },
+            Result.Ok(Option.None) => break,
+            Result.Err(why) => return Decoded { records: out, used: pos, stop: why },
+        }
+    }
+    Decoded { records: out, used: pos, stop: "" }
+}
+
+pub fn snap_path(dir: string, gen: int) -> string {
+    "${dir}/snap-${gen}.db"
+}
+
+pub fn wal_path(dir: string, gen: int) -> string {
+    "${dir}/wal-${gen}.log"
+}
+
+/// The generations present in `dir`: snapshots and logs.
+pub fn generations(dir: string, prefix: string, suffix: string) -> Result<[int], string> {
+    var out: [int] = [];
+    for n in fs.list_dir(dir)? {
+        if (n.starts_with(prefix) && n.ends_with(suffix)) {
+            match (parse_int(n.substring(prefix.len(), n.len() - suffix.len()))) {
+                Option.Some(g) => out.push(g),
+                Option.None => { },
+            }
+        }
+    }
+    Result.Ok(sort(out))
+}
+
+// ---- the writer
+
+/// What a commit hands the writer: its record, and the answer to send once it is on disk.
+pub enum WalMsg {
+    Append(bytes, Channel<Reply>, Reply),
+    /// A snapshot of the database as of every append before it, for generation N.
+    Checkpoint(int, bytes),
+    Stop(Channel<int>),
+}
+
+pub struct WalState {
+    dir: string,
+    gen: int,
+    out: int,
+    /// Bytes in the current log.
+    size: int,
+}
+
+pub fn open_log(dir: string, gen: int) -> Result<WalState, string> {
+    let path = wal_path(dir, gen);
+    let size = if (fs.exists(path)) { fs.file_size(path)? } else { 0 };
+    let out = fs.open(path, "a")?;
+    Result.Ok(WalState { dir: dir, gen: gen, out: out, size: size })
+}
+
+/// Writes a snapshot for generation `gen` and switches the log to it.
+pub fn checkpoint(w: WalState, gen: int, snapshot: bytes) -> Result<int, string> {
+    let tmp = snap_path(w.dir, gen) + ".tmp";
+    let h = fs.open(tmp, "w")?;
+    fs.write_bytes(h, snapshot)?;
+    fs.sync(h)?;
+    close(h);
+    fs.rename(tmp, snap_path(w.dir, gen))?;
+    let old = w.gen;
+    close(w.out);
+    let next = open_log(w.dir, gen)?;
+    w.gen = next.gen;
+    w.out = next.out;
+    w.size = next.size;
+    // the older pair is no longer needed
+    fs.remove_file(wal_path(w.dir, old));
+    if (fs.exists(snap_path(w.dir, old))) {
+        fs.remove_file(snap_path(w.dir, old));
+    }
+    Result.Ok(0)
+}
+
+/// The writer fiber: takes every append that queued while the last sync ran, writes them at once,
+/// syncs, and answers them all (group commit).
+pub fn writer(w: WalState, inbox: Channel<WalMsg>, failed: Reply) {
+    var pending: [WalMsg] = [];
+    while (true) {
+        let first = if (pending.len() > 0) {
+            let m = pending[0];
+            pending = pending.slice(1, pending.len());
+            m
+        } else {
+            match (recv(inbox)) {
+                Option.Some(m) => m,
+                Option.None => return,
+            }
+        };
+        match (first) {
+            WalMsg.Stop(done) => {
+                close(w.out);
+                send(done, 0);
+                return;
+            },
+            WalMsg.Checkpoint(gen, snap) => {
+                match (checkpoint(w, gen, snap)) {
+                    Result.Ok(_) => { },
+                    Result.Err(e) => eprint("raysql: checkpoint ${gen} failed: ${e}"),
+                }
+            },
+            WalMsg.Append(rec, reply, answer) => {
+                var parts: [bytes] = [rec];
+                var waiting: [(Channel<Reply>, Reply)] = [(reply, answer)];
+                // everything else that is already queued, up to a checkpoint or a stop
+                while (true) {
+                    match (try_recv(inbox)) {
+                        Received.Got(m) => {
+                            match (m) {
+                                WalMsg.Append(r2, c2, a2) => {
+                                    parts.push(r2);
+                                    waiting.push((c2, a2));
+                                },
+                                other => {
+                                    pending.push(other);
+                                    break;
+                                },
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+                let data = bytes_concat(parts);
+                let ok = match (fs.write_bytes(w.out, data)) {
+                    Result.Ok(_) => fs.sync_data(w.out).is_ok(),
+                    Result.Err(_) => false,
+                };
+                w.size = w.size + data.len();
+                for p in waiting {
+                    // a commit that could not reach the disk is not acknowledged as one
+                    send(p.0, if (ok) { p.1 } else { failed });
+                }
+                if (!ok) {
+                    // memory is ahead of the disk now: stop, the way PostgreSQL panics, and let
+                    // recovery start again from what is on disk
+                    eprint(
+                        "raysql: a log write failed: ${waiting.len()} commit(s) answered with an error; stopping"
+                    );
+                    exit(70);
+                }
+            },
+        }
+    }
+}

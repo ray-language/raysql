@@ -1,0 +1,15 @@
+# dependencies downloaded by the package manager
+.ray-deps/
+# the web packages of dependencies, linked by ray for the editor
+/node_modules/
+# the device link of `ray dev --device` (port + token)
+.ray-dev
+
+# the native binary (make build)
+/raysql
+# local configuration and data
+/raysql.toml
+/data/
+
+# python bytecode of the scripts
+__pycache__/

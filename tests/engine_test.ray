@@ -1,0 +1,208 @@
+import std/fs;
+import engine;
+from engine import Req;
+from parser import parse_script;
+from reply import Reply;
+from value import Value, to_text;
+
+// Runs every statement of `sql` as session `sid` and returns the last answer.
+fn sql(inbox: Channel<Req>, sid: int, text: string) -> Reply {
+    let stmts = match (parse_script(text)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => panic("parse: ${e.message}: ${text}"),
+    };
+    var last = Reply {
+        names: [],
+        tys: [],
+        rows: [],
+        has_rows: false,
+        tag: "",
+        error: [],
+        notices: [],
+        status: "I"
+    };
+    for s in stmts {
+        let reply: Channel<Reply> = Channel.bounded(1);
+        send(inbox, Req.Run(sid, s, [], reply));
+        last = recv(reply).unwrap_or(last);
+    }
+    last
+}
+
+fn ok(inbox: Channel<Req>, sid: int, text: string) -> Reply {
+    let r = sql(inbox, sid, text);
+    if (r.error.len() > 0) {
+        panic("${text}: ${r.error[0].code} ${r.error[0].message}");
+    }
+    r
+}
+
+fn code(inbox: Channel<Req>, sid: int, text: string) -> string {
+    let r = sql(inbox, sid, text);
+    if (r.error.len() > 0) {
+        r.error[0].code
+    } else {
+        "ok"
+    }
+}
+
+// The rows as text, cells joined by "|" and rows by ",".
+fn rows(inbox: Channel<Req>, sid: int, text: string) -> string {
+    let r = ok(inbox, sid, text);
+    var out: [string] = [];
+    for row in r.rows {
+        var cells: [string] = [];
+        for v in row {
+            cells.push(to_text(v).unwrap_or("NULL"));
+        }
+        out.push(join(cells, "|"));
+    }
+    join(out, ",")
+}
+
+fn start(dir: string, checkpoint: int) -> Channel<Req> {
+    match (engine.start(dir, checkpoint)) {
+        Result.Ok(s) => s.inbox,
+        Result.Err(e) => panic(e),
+    }
+}
+
+@test
+fn constraints_and_types() {
+    let dir = fs.make_temp_dir("raysql-engine").unwrap();
+    let db = start(dir, 0);
+    ok(
+        db,
+        1,
+        "create table t (id bigserial primary key, name text not null, email text unique, n int default 7)"
+    );
+    assert_eq(
+        ok(db, 1, "insert into t (name, email) values ('a', 'a@x'), ('b', null), ('c', null)").tag,
+        "INSERT 0 3"
+    );
+    assert_eq(code(db, 1, "insert into t (name, email) values ('d', 'a@x')"), "23505");
+    assert_eq(code(db, 1, "insert into t (email) values ('z')"), "23502");
+    assert_eq(code(db, 1, "insert into t (name, n) values ('e', 'seven')"), "22P02");
+    assert_eq(code(db, 1, "insert into t (name, n) values ('e', true)"), "42804");
+    assert_eq(rows(db, 1, "select id, n from t order by id"), "1|7,2|7,3|7");
+    // a failed statement left no row behind; the serial values it took are spent, like a
+    // sequence's (the two that failed before taking one, at planning, spent none)
+    assert_eq(rows(db, 1, "insert into t (name) values ('f') returning id"), "6");
+    assert_eq(rows(db, 1, "select count(*) from t"), "4");
+    assert_eq(code(db, 1, "update t set email = 'a@x' where name = 'b'"), "23505");
+    assert_eq(rows(db, 1, "update t set id = id + 10 returning id"), "11,12,13,16");
+    assert_eq(code(db, 1, "select * from t where name = 1"), "42883");
+    assert_eq(rows(db, 1, "select name from t where id = '12'"), "b");
+    engine.stop(db);
+    fs.remove_all(dir);
+}
+
+@test
+fn transactions_are_private_until_commit() {
+    let dir = fs.make_temp_dir("raysql-engine").unwrap();
+    let db = start(dir, 0);
+    ok(db, 1, "create table acct (id int primary key, balance int not null)");
+    ok(db, 1, "insert into acct values (1, 100), (2, 100)");
+    ok(db, 1, "begin");
+    ok(db, 1, "update acct set balance = balance - 30 where id = 1");
+    ok(db, 1, "update acct set balance = balance + 30 where id = 2");
+    // session 2 does not see session 1's writes yet
+    assert_eq(rows(db, 2, "select balance from acct order by id"), "100,100");
+    assert_eq(rows(db, 1, "select balance from acct order by id"), "70,130");
+    assert_eq(ok(db, 1, "commit").tag, "COMMIT");
+    assert_eq(rows(db, 2, "select balance from acct order by id"), "70,130");
+    // rollback
+    ok(db, 2, "begin; delete from acct; insert into acct values (9, 9)");
+    assert_eq(rows(db, 2, "select count(*) from acct"), "1");
+    ok(db, 2, "rollback");
+    assert_eq(rows(db, 1, "select sum(balance) from acct"), "200");
+    // a failed statement fails the transaction; COMMIT then rolls back
+    ok(db, 1, "begin");
+    ok(db, 1, "insert into acct values (3, 3)");
+    assert_eq(code(db, 1, "insert into acct values (3, 4)"), "23505");
+    assert_eq(code(db, 1, "select 1"), "25P02");
+    assert_eq(ok(db, 1, "commit").tag, "ROLLBACK");
+    assert_eq(rows(db, 1, "select count(*) from acct"), "2");
+    // two sessions update the same row: the first COMMIT wins, the second fails with 40001
+    ok(db, 1, "begin");
+    ok(db, 2, "begin");
+    ok(db, 1, "update acct set balance = balance + 1 where id = 1");
+    ok(db, 2, "update acct set balance = balance + 2 where id = 1");
+    assert_eq(ok(db, 1, "commit").tag, "COMMIT");
+    let r = sql(db, 2, "commit");
+    assert_eq(r.error[0].code, "40001");
+    assert_eq(rows(db, 1, "select balance from acct where id = 1"), "71");
+    // two sessions insert the same key: the second COMMIT is a unique violation
+    ok(db, 1, "begin; insert into acct values (5, 1)");
+    ok(db, 2, "begin; insert into acct values (5, 2)");
+    ok(db, 1, "commit");
+    assert_eq(sql(db, 2, "commit").error[0].code, "23505");
+    // DDL is refused inside a block
+    ok(db, 1, "begin");
+    assert_eq(code(db, 1, "create table x (a int)"), "25001");
+    ok(db, 1, "rollback");
+    engine.stop(db);
+    fs.remove_all(dir);
+}
+
+@test
+fn the_log_brings_everything_back() {
+    let dir = fs.make_temp_dir("raysql-engine").unwrap();
+    var db = start(dir, 0);
+    ok(db, 1, "create table kv (k text primary key, v int)");
+    ok(db, 1, "create index kv_v on kv (v)");
+    for i in 0..50 {
+        ok(db, 1, "insert into kv values ('k${i}', ${i % 7})");
+    }
+    ok(db, 1, "delete from kv where v = 0");
+    ok(db, 1, "update kv set v = v * 10 where v = 1");
+    ok(db, 1, "create table gone (a int)");
+    ok(db, 1, "drop table gone");
+    let before = rows(db, 1, "select k, v from kv order by k");
+    engine.stop(db);
+    db = start(dir, 0);
+    assert_eq(rows(db, 1, "select k, v from kv order by k"), before);
+    assert_eq(code(db, 1, "select * from gone"), "42P01");
+    // the index came back too: an equality on v uses it
+    assert_eq(
+        rows(db, 1, "explain select k from kv where v = 10"),
+        "-> Index Scan using kv_v on kv"
+    );
+    // a torn record at the end of the log (the process died writing it) is cut on startup
+    engine.stop(db);
+    let log = "${dir}/wal-0.log";
+    let h = fs.open(log, "a").unwrap();
+    fs.write_bytes(h, bytes_of([0, 0, 1, 0, 9, 9]));
+    close(h);
+    let s = engine.start(dir, 0).unwrap();
+    assert_eq(s.notes.len(), 1);
+    assert_eq(rows(s.inbox, 1, "select k, v from kv order by k"), before);
+    engine.stop(s.inbox);
+    fs.remove_all(dir);
+}
+
+@test
+fn checkpoints_replace_the_log_with_a_snapshot() {
+    let dir = fs.make_temp_dir("raysql-engine").unwrap();
+    // a checkpoint every 4 KiB of log
+    var db = start(dir, 4096);
+    ok(db, 1, "create table t (id int primary key, s text, f float8, b bool)");
+    for i in 0..300 {
+        ok(db, 1, "insert into t values (${i}, 'row ${i}', ${i}.5, ${i % 2 == 0})");
+    }
+    ok(db, 1, "update t set s = null where id % 3 = 0");
+    ok(db, 1, "delete from t where id > 250");
+    let before = rows(db, 1, "select count(*), count(s), sum(f), sum(id) from t where b");
+    engine.stop(db);
+    let names = fs.list_dir(dir).unwrap();
+    let snaps = names.filter(fn(n: string) -> bool { n.starts_with("snap-") && n.ends_with(".db") });
+    let logs = names.filter(fn(n: string) -> bool { n.starts_with("wal-") });
+    // old generations are removed: one snapshot and one log remain
+    assert_eq(snaps.len(), 1);
+    assert_eq(logs.len(), 1);
+    db = start(dir, 4096);
+    assert_eq(rows(db, 1, "select count(*), count(s), sum(f), sum(id) from t where b"), before);
+    assert_eq(rows(db, 1, "select s, f from t where id = 7"), "row 7|7.5");
+    engine.stop(db);
+    fs.remove_all(dir);
+}

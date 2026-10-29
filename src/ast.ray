@@ -1,0 +1,147 @@
+//! The parsed statement, before names are resolved against the catalog.
+
+from value import Value, Ty;
+
+pub enum Expr {
+    Lit(Value),
+    /// A quoted string: its type comes from where it is used.
+    Str(string),
+    /// `$n`, 1-based.
+    Param(int),
+    /// `qualifier.name` (qualifier "" when there is none).
+    Col(string, string),
+    Unary(string, Expr),
+    Binary(string, Expr, Expr),
+    /// `e IS [NOT] NULL` (true = NOT).
+    IsNull(Expr, bool),
+    Between(Expr, Expr, Expr, bool),
+    InList(Expr, [Expr], bool),
+    InSelect(Expr, Select, bool),
+    Exists(Select, bool),
+    Subquery(Select),
+    /// `e [NOT] LIKE|ILIKE pattern` (negated, case-insensitive).
+    Like(Expr, Expr, bool, bool),
+    /// CASE [operand] WHEN … THEN … [ELSE …] END
+    Case([Expr], [Expr], [Expr], [Expr]),
+    Cast(Expr, Ty),
+    /// name(args), DISTINCT, `*`
+    Func(string, [Expr], bool, bool),
+}
+
+pub enum SelItem {
+    /// `*` or `t.*` (the qualifier, "" for all).
+    All(string),
+    /// An expression and its alias ("" when none was written).
+    One(Expr, string),
+}
+
+pub struct FromItem {
+    table: string,
+    alias: string,
+    /// "" for the first source, "inner", "left" or "cross".
+    join: string,
+    on: [Expr],
+    /// A subquery in FROM: `(SELECT …) AS alias`.
+    sub: [Select],
+}
+
+pub struct OrderItem {
+    expr: Expr,
+    desc: bool,
+    /// 0 = the default (NULLS LAST ascending, FIRST descending), 1 = FIRST, 2 = LAST.
+    nulls: int,
+}
+
+pub struct Select {
+    distinct: bool,
+    items: [SelItem],
+    from: [FromItem],
+    where_: [Expr],
+    group_by: [Expr],
+    having: [Expr],
+    order_by: [OrderItem],
+    limit: [Expr],
+    offset: [Expr],
+    /// UNION [ALL] / EXCEPT / INTERSECT with the next select: ("union", all, rhs).
+    set_op: string,
+    set_all: bool,
+    set_rhs: [Select],
+}
+
+pub struct ColumnDef {
+    name: string,
+    ty: Ty,
+    not_null: bool,
+    primary: bool,
+    unique: bool,
+    default: [Expr],
+    /// SERIAL/BIGSERIAL and GENERATED … AS IDENTITY: filled from a counter when left out.
+    serial: bool,
+}
+
+pub struct CreateTable {
+    name: string,
+    if_not_exists: bool,
+    columns: [ColumnDef],
+}
+
+pub struct CreateIndex {
+    name: string,
+    table: string,
+    columns: [string],
+    unique: bool,
+    if_not_exists: bool,
+}
+
+pub struct Insert {
+    table: string,
+    columns: [string],
+    rows: [[Expr]],
+    query: [Select],
+    returning: [SelItem],
+    /// ON CONFLICT DO NOTHING
+    do_nothing: bool,
+}
+
+pub struct Assign {
+    column: string,
+    value: Expr,
+}
+
+pub struct Update {
+    table: string,
+    alias: string,
+    sets: [Assign],
+    where_: [Expr],
+    returning: [SelItem],
+}
+
+pub struct Delete {
+    table: string,
+    alias: string,
+    where_: [Expr],
+    returning: [SelItem],
+}
+
+pub enum Stmt {
+    Select(Select),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
+    CreateTable(CreateTable),
+    DropTable(string, bool),
+    CreateIndex(CreateIndex),
+    DropIndex(string, bool),
+    Begin,
+    Commit,
+    Rollback,
+    /// SET name = value / SET name TO value (accepted, mostly ignored)
+    Set(string, string),
+    Show(string),
+    Explain(Select),
+    Empty,
+}
+
+pub fn none_expr() -> [Expr] {
+    []
+}

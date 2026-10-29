@@ -1,0 +1,78 @@
+import std/math;
+import value;
+from value import Value, Ty;
+import exec;
+import parser;
+
+@test
+fn floats_print_like_postgres() {
+    assert_eq(value.fmt_float(3.0), "3");
+    assert_eq(value.fmt_float(0.1), "0.1");
+    assert_eq(value.fmt_float(-2.5), "-2.5");
+    assert_eq(value.fmt_float(1000000000000000.0), "1e+15");
+    assert_eq(value.fmt_float(123456789012345.0), "123456789012345");
+    assert_eq(value.fmt_float(1e100), "1e+100");
+    assert_eq(value.fmt_float(1.5e20), "1.5e+20");
+    assert_eq(value.fmt_float(0.0001), "0.0001");
+    assert_eq(value.fmt_float(1e-5), "1e-05");
+    assert_eq(value.fmt_float(-0.000123), "-0.000123");
+    assert_eq(value.fmt_float(0.1 + 0.2), "0.30000000000000004");
+    assert_eq(value.fmt_float(0.0), "0");
+    // from its bits: the VM merges the literals 0.0 and -0.0 into one constant (finding #298)
+    assert_eq(value.fmt_float(math.float_from_bits(math.MIN_INT)), "-0");
+    assert_eq(value.fmt_float(1.0 / 0.0), "Infinity");
+    assert_eq(value.fmt_float(0.0 / 0.0), "NaN");
+}
+
+fn code_of(r: Result<Value, value.SqlError>) -> string {
+    match (r) {
+        Result.Ok(_) => "ok",
+        Result.Err(e) => e.code,
+    }
+}
+
+@test
+fn input_functions() {
+    assert_eq(value.key_of(value.parse_as(" 42", Ty.Int).ok().unwrap()), "i42");
+    assert_eq(code_of(value.parse_as("4x", Ty.Int)), "22P02");
+    assert_eq(code_of(value.parse_as("99999999999999999999", Ty.Int)), "22003");
+    assert_eq(value.key_of(value.parse_as("on", Ty.Bool).ok().unwrap()), "bt");
+    assert_eq(code_of(value.parse_as("maybe", Ty.Bool)), "22P02");
+    assert_eq(code_of(value.parse_as("inf", Ty.Real)), "ok");
+    assert_eq(code_of(value.parse_as("1e3", Ty.Real)), "ok");
+    assert_eq(code_of(value.parse_as("1,5", Ty.Real)), "22P02");
+    // an int and a float of the same number are the same key (GROUP BY, indexes)
+    assert_eq(value.key_of(Value.Real(2.0)), value.key_of(Value.Int(2)));
+}
+
+@test
+fn like_patterns() {
+    assert(exec.like("abc", "a%"));
+    assert(exec.like("abc", "%c"));
+    assert(exec.like("abc", "a_c"));
+    assert(exec.like("abc", "%"));
+    assert(!exec.like("abc", "ab"));
+    assert(exec.like("a%c", "a\\%c"));
+    assert(!exec.like("abc", "a\\%c"));
+    assert(exec.like("", "%"));
+    assert(!exec.like("", "_"));
+    assert(exec.like("mississippi", "%iss%ppi"));
+}
+
+@test
+fn parser_errors_are_positioned_words() {
+    let msg = match (parser.parse_script("select 1 from where")) {
+        Result.Ok(_) => "",
+        Result.Err(e) => e.message,
+    };
+    assert_eq(msg, "syntax error at or near \"where\"");
+    let end = match (parser.parse_script("select 1 +")) {
+        Result.Ok(_) => "",
+        Result.Err(e) => e.message,
+    };
+    assert_eq(end, "syntax error at end of input");
+    match (parser.parse_script("select 'a'';b'; select 2")) {
+        Result.Ok(s) => assert_eq(s.len(), 2),
+        Result.Err(e) => panic(e.message),
+    }
+}

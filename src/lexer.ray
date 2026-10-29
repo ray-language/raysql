@@ -1,0 +1,194 @@
+//! SQL text to tokens. Unquoted identifiers and keywords fold to lower case; `"Quoted"` ones keep
+//! their case. Strings are `'…'` with `''` for a quote, and `E'…'` takes backslash escapes.
+
+from value import SqlError, err;
+
+pub enum Tok {
+    Word(string),
+    Quoted(string),
+    Str(string),
+    Num(string),
+    Param(int),
+    Op(string),
+    End,
+}
+
+pub struct Token {
+    tok: Tok,
+    pos: int,
+}
+
+pub fn tokenize(src: string) -> Result<[Token], SqlError> {
+    let cs = src.chars();
+    let n = cs.len();
+    var out: [Token] = [];
+    var i = 0;
+    while (i < n) {
+        let c = cs[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            i = i + 1;
+            continue;
+        }
+        // comments: -- to the end of the line, /* … */
+        if (c == '-' && i + 1 < n && cs[i + 1] == '-') {
+            while (i < n && cs[i] != '\n') {
+                i = i + 1;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < n && cs[i + 1] == '*') {
+            i = i + 2;
+            while (i + 1 < n && !(cs[i] == '*' && cs[i + 1] == '/')) {
+                i = i + 1;
+            }
+            i = i + 2;
+            continue;
+        }
+        let start = i;
+        if ((c == 'e' || c == 'E') && i + 1 < n && cs[i + 1] == '\'') {
+            let (s, next) = read_string(cs, i + 1, true)?;
+            out.push(Token { tok: Tok.Str(s), pos: start });
+            i = next;
+            continue;
+        }
+        if (is_ident_start(c)) {
+            while (i < n && is_ident_char(cs[i])) {
+                i = i + 1;
+            }
+            out.push(Token { tok: Tok.Word(cs.chars_to_string(start, i).to_lower()), pos: start });
+            continue;
+        }
+        if (c == '"') {
+            var s = "";
+            i = i + 1;
+            while (true) {
+                if (i >= n) {
+                    return err("42601", "unterminated quoted identifier at position ${start + 1}");
+                }
+                if (cs[i] == '"') {
+                    if (i + 1 < n && cs[i + 1] == '"') {
+                        s = s + "\"";
+                        i = i + 2;
+                        continue;
+                    }
+                    i = i + 1;
+                    break;
+                }
+                s = s + to_string(cs[i]);
+                i = i + 1;
+            }
+            out.push(Token { tok: Tok.Quoted(s), pos: start });
+            continue;
+        }
+        if (c == '\'') {
+            let (s, next) = read_string(cs, i, false)?;
+            out.push(Token { tok: Tok.Str(s), pos: start });
+            i = next;
+            continue;
+        }
+        if (is_digit(c) || (c == '.' && i + 1 < n && is_digit(cs[i + 1]))) {
+            while (i < n && is_digit(cs[i])) {
+                i = i + 1;
+            }
+            if (i < n && cs[i] == '.') {
+                i = i + 1;
+                while (i < n && is_digit(cs[i])) {
+                    i = i + 1;
+                }
+            }
+            if (i < n && (cs[i] == 'e' || cs[i] == 'E')) {
+                var j = i + 1;
+                if (j < n && (cs[j] == '+' || cs[j] == '-')) {
+                    j = j + 1;
+                }
+                if (j < n && is_digit(cs[j])) {
+                    i = j;
+                    while (i < n && is_digit(cs[i])) {
+                        i = i + 1;
+                    }
+                }
+            }
+            out.push(Token { tok: Tok.Num(cs.chars_to_string(start, i)), pos: start });
+            continue;
+        }
+        if (c == '$' && i + 1 < n && is_digit(cs[i + 1])) {
+            i = i + 1;
+            while (i < n && is_digit(cs[i])) {
+                i = i + 1;
+            }
+            let num = parse_int(cs.chars_to_string(start + 1, i)).unwrap_or(0);
+            out.push(Token { tok: Tok.Param(num), pos: start });
+            continue;
+        }
+        // two-character operators first
+        if (i + 1 < n) {
+            let two = cs.chars_to_string(i, i + 2);
+            if (["<=", ">=", "<>", "!=", "||", "::"].contains(two)) {
+                out.push(Token { tok: Tok.Op(if (two == "!=") { "<>" } else { two }), pos: start });
+                i = i + 2;
+                continue;
+            }
+        }
+        if (['(', ')', ',', ';', '*', '+', '-', '/', '%', '=', '<', '>', '.'].contains(c)) {
+            out.push(Token { tok: Tok.Op(to_string(c)), pos: start });
+            i = i + 1;
+            continue;
+        }
+        return err("42601", "syntax error at or near \"${to_string(c)}\"");
+    }
+    out.push(Token { tok: Tok.End, pos: n });
+    Result.Ok(out)
+}
+
+fn read_string(cs: [char], at: int, escapes: bool) -> Result<(string, int), SqlError> {
+    let n = cs.len();
+    var i = at + 1;
+    var parts: [string] = [];
+    var from = i;
+    while (true) {
+        if (i >= n) {
+            return err("42601", "unterminated quoted string at position ${at + 1}");
+        }
+        let c = cs[i];
+        if (c == '\'') {
+            parts.push(cs.chars_to_string(from, i));
+            if (i + 1 < n && cs[i + 1] == '\'') {
+                parts.push("'");
+                i = i + 2;
+                from = i;
+                continue;
+            }
+            i = i + 1;
+            break;
+        }
+        if (escapes && c == '\\' && i + 1 < n) {
+            parts.push(cs.chars_to_string(from, i));
+            let e = cs[i + 1];
+            parts.push(match (e) {
+                'n' => "\n",
+                't' => "\t",
+                'r' => "\r",
+                'b' => "\u{8}",
+                'f' => "\u{c}",
+                _ => to_string(e),
+            });
+            i = i + 2;
+            from = i;
+            continue;
+        }
+        i = i + 1;
+    }
+    return Result.Ok((join(parts, ""), i));
+}
+
+fn is_digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_ident_start(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || char_code(c) >= 128
+}
+
+fn is_ident_char(c: char) -> bool {
+    is_ident_start(c) || is_digit(c) || c == '$'
+}

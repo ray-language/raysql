@@ -1,0 +1,1303 @@
+//! Evaluating bound expressions and running query plans.
+
+import std/math;
+import std/random;
+from value import
+    Value,
+    Ty,
+    SqlError,
+    err,
+    cast,
+    compare,
+    key_of,
+    row_key,
+    is_null,
+    to_text,
+    fmt_float;
+from catalog import Db, Txn, Table, table, scan, probe;
+from plan import BExpr, Plan, Source, AggSpec, SortKey;
+
+pub struct Ctx {
+    db: Db,
+    txn: Txn,
+    params: [Value],
+    /// The rows of the enclosing queries, innermost last (correlated subqueries).
+    outer: [[Value]],
+}
+
+fn nested(ctx: Ctx, row: [Value]) -> Ctx {
+    Ctx { db: ctx.db, txn: ctx.txn, params: ctx.params, outer: ctx.outer + [row] }
+}
+
+// ---- expressions
+
+pub fn truth(v: Value) -> bool {
+    match (v) {
+        Value.Bool(b) => b,
+        _ => false,
+    }
+}
+
+pub fn eval(e: BExpr, row: [Value], ctx: Ctx) -> Result<Value, SqlError> {
+    match (e) {
+        BExpr.Const(v) => Result.Ok(v),
+        BExpr.Param(i) => Result.Ok(ctx.params[i]),
+        BExpr.Col(i) => Result.Ok(row[i]),
+        BExpr.Outer(up, i) => Result.Ok(ctx.outer[ctx.outer.len() - up][i]),
+        BExpr.Neg(a) => {
+            match (eval(a, row, ctx)?) {
+                Value.Int(n) => {
+                    match (math.checked_sub(0, n)) {
+                        Option.Some(r) => Result.Ok(Value.Int(r)),
+                        Option.None => err("22003", "bigint out of range"),
+                    }
+                },
+                Value.Real(f) => Result.Ok(Value.Real(-f)),
+                v => Result.Ok(v),
+            }
+        },
+        BExpr.Not(a) => {
+            match (eval(a, row, ctx)?) {
+                Value.Bool(b) => Result.Ok(Value.Bool(!b)),
+                _ => Result.Ok(Value.Null),
+            }
+        },
+        BExpr.And(a, b) => {
+            let x = eval(a, row, ctx)?;
+            match (x) {
+                Value.Bool(false) => return Result.Ok(x),
+                _ => { },
+            }
+            let y = eval(b, row, ctx)?;
+            match ((x, y)) {
+                (_, Value.Bool(false)) => Result.Ok(y),
+                (Value.Bool(true), Value.Bool(true)) => Result.Ok(y),
+                _ => Result.Ok(Value.Null),
+            }
+        },
+        BExpr.Or(a, b) => {
+            let x = eval(a, row, ctx)?;
+            match (x) {
+                Value.Bool(true) => return Result.Ok(x),
+                _ => { },
+            }
+            let y = eval(b, row, ctx)?;
+            match ((x, y)) {
+                (_, Value.Bool(true)) => Result.Ok(y),
+                (Value.Bool(false), Value.Bool(false)) => Result.Ok(y),
+                _ => Result.Ok(Value.Null),
+            }
+        },
+        BExpr.Arith(op, a, b, ty) => arith(op, eval(a, row, ctx)?, eval(b, row, ctx)?, ty),
+        BExpr.Cmp(op, a, b) => {
+            let x = eval(a, row, ctx)?;
+            let y = eval(b, row, ctx)?;
+            if (is_null(x) || is_null(y)) {
+                return Result.Ok(Value.Null);
+            }
+            let c = compare(x, y);
+            Result.Ok(Value.Bool(match (op) {
+                "=" => c == 0,
+                "<>" => c != 0,
+                "<" => c < 0,
+                ">" => c > 0,
+                "<=" => c <= 0,
+                _ => c >= 0,
+            }))
+        },
+        BExpr.Concat(a, b) => {
+            let x = eval(a, row, ctx)?;
+            let y = eval(b, row, ctx)?;
+            match ((to_text(x), to_text(y))) {
+                (Option.Some(s), Option.Some(t)) => Result.Ok(Value.Text(s + t)),
+                _ => Result.Ok(Value.Null),
+            }
+        },
+        BExpr.IsNull(a, neg) => {
+            let n = is_null(eval(a, row, ctx)?);
+            Result.Ok(Value.Bool(if (neg) { !n } else { n }))
+        },
+        BExpr.InList(a, items, neg) => {
+            let x = eval(a, row, ctx)?;
+            if (is_null(x)) {
+                return Result.Ok(Value.Null);
+            }
+            var saw_null = false;
+            for it in items {
+                let y = eval(it, row, ctx)?;
+                if (is_null(y)) {
+                    saw_null = true;
+                } else if (compare(x, y) == 0) {
+                    return Result.Ok(Value.Bool(!neg));
+                }
+            }
+            if (saw_null) {
+                Result.Ok(Value.Null)
+            } else {
+                Result.Ok(Value.Bool(neg))
+            }
+        },
+        BExpr.InSet(a, set, has_null, neg) => {
+            let x = eval(a, row, ctx)?;
+            if (is_null(x)) {
+                return Result.Ok(
+                    if (set.len() == 0 && !has_null) { Value.Bool(neg) } else { Value.Null }
+                );
+            }
+            if (set.contains_key(key_of(x))) {
+                return Result.Ok(Value.Bool(!neg));
+            }
+            if (has_null) {
+                Result.Ok(Value.Null)
+            } else {
+                Result.Ok(Value.Bool(neg))
+            }
+        },
+        BExpr.Like(a, pat, neg, ci) => {
+            let x = eval(a, row, ctx)?;
+            let p = eval(pat, row, ctx)?;
+            match ((to_text(x), to_text(p))) {
+                (Option.Some(s), Option.Some(q)) => {
+                    let m = if (ci) { like(s.to_lower(), q.to_lower()) } else { like(s, q) };
+                    Result.Ok(Value.Bool(if (neg) { !m } else { m }))
+                },
+                _ => Result.Ok(Value.Null),
+            }
+        },
+        BExpr.Case(operand, whens, thens, otherwise) => {
+            let subject = if (operand.len() > 0) {
+                eval(operand[0], row, ctx)?
+            } else {
+                Value.Null
+            };
+            for i in 0..whens.len() {
+                let w = eval(whens[i], row, ctx)?;
+                let hit = if (operand.len() > 0) {
+                    !is_null(subject) && !is_null(w) && compare(subject, w) == 0
+                } else {
+                    truth(w)
+                };
+                if (hit) {
+                    return eval(thens[i], row, ctx);
+                }
+            }
+            if (otherwise.len() > 0) {
+                eval(otherwise[0], row, ctx)
+            } else {
+                Result.Ok(Value.Null)
+            }
+        },
+        BExpr.Cast(a, ty) => cast(eval(a, row, ctx)?, ty),
+        BExpr.Call(name, args) => {
+            var vals: [Value] = [];
+            // coalesce stops at the first non-null: later arguments may fail or be costly
+            if (name == "coalesce") {
+                for a in args {
+                    let v = eval(a, row, ctx)?;
+                    if (!is_null(v)) {
+                        return Result.Ok(v);
+                    }
+                }
+                return Result.Ok(Value.Null);
+            }
+            for a in args {
+                vals.push(eval(a, row, ctx)?);
+            }
+            call(name, vals)
+        },
+        BExpr.Sub(kind, plan, left, neg) => {
+            let inner = nested(ctx, row);
+            let rows = run(plan, inner)?;
+            match (kind) {
+                "exists" => Result.Ok(Value.Bool(if (neg) { rows.len() == 0 } else { rows.len() > 0 })),
+                "scalar" => {
+                    if (rows.len() > 1) {
+                        return err(
+                            "21000",
+                            "more than one row returned by a subquery used as an expression"
+                        );
+                    }
+                    Result.Ok(if (rows.len() == 0) { Value.Null } else { rows[0][0] })
+                },
+                _ => {
+                    let x = eval(left[0], row, ctx)?;
+                    if (is_null(x)) {
+                        return Result.Ok(
+                            if (rows.len() == 0) { Value.Bool(neg) } else { Value.Null }
+                        );
+                    }
+                    var saw_null = false;
+                    for r in rows {
+                        if (is_null(r[0])) {
+                            saw_null = true;
+                        } else if (compare(x, r[0]) == 0) {
+                            return Result.Ok(Value.Bool(!neg));
+                        }
+                    }
+                    Result.Ok(if (saw_null) { Value.Null } else { Value.Bool(neg) })
+                },
+            }
+        },
+    }
+}
+
+fn arith(op: string, x: Value, y: Value, ty: Ty) -> Result<Value, SqlError> {
+    if (is_null(x) || is_null(y)) {
+        return Result.Ok(Value.Null);
+    }
+    match (ty) {
+        Ty.Int => {
+            let a = match (x) {
+                Value.Int(n) => n,
+                _ => 0,
+            };
+            let b = match (y) {
+                Value.Int(n) => n,
+                _ => 0,
+            };
+            let r = match (op) {
+                "+" => math.checked_add(a, b),
+                "-" => math.checked_sub(a, b),
+                "*" => math.checked_mul(a, b),
+                "/" => {
+                    if (b == 0) {
+                        return err("22012", "division by zero");
+                    }
+                    if (b == -1) {
+                        math.checked_sub(0, a)
+                    } else {
+                        Option.Some(a / b)
+                    }
+                },
+                _ => {
+                    if (b == 0) {
+                        return err("22012", "division by zero");
+                    }
+                    if (b == -1) {
+                        Option.Some(0)
+                    } else {
+                        Option.Some(a % b)
+                    }
+                },
+            };
+            match (r) {
+                Option.Some(n) => Result.Ok(Value.Int(n)),
+                Option.None => err("22003", "bigint out of range"),
+            }
+        },
+        _ => {
+            let a = as_float(x);
+            let b = as_float(y);
+            let r = match (op) {
+                "+" => a + b,
+                "-" => a - b,
+                "*" => a * b,
+                _ => {
+                    if (b == 0.0) {
+                        return err("22012", "division by zero");
+                    }
+                    a / b
+                },
+            };
+            if (is_inf(r) && !is_inf(a) && !is_inf(b)) {
+                return err("22003", "value out of range: overflow");
+            }
+            Result.Ok(Value.Real(r))
+        },
+    }
+}
+
+fn is_inf(f: float) -> bool {
+    f == 1.0 / 0.0 || f == -1.0 / 0.0
+}
+
+pub fn as_float(v: Value) -> float {
+    match (v) {
+        Value.Int(n) => n as float,
+        Value.Real(f) => f,
+        _ => 0.0,
+    }
+}
+
+fn as_int(v: Value) -> int {
+    match (v) {
+        Value.Int(n) => n,
+        Value.Real(f) => f as int,
+        _ => 0,
+    }
+}
+
+fn text_of(v: Value) -> string {
+    to_text(v).unwrap_or("")
+}
+
+/// LIKE: `%` any run, `_` one character, `\` escapes the next.
+pub fn like(s: string, pat: string) -> bool {
+    let cs = s.chars();
+    let ps = pat.chars();
+    // the pattern as (kind, char): 0 literal, 1 one character, 2 any run
+    var items: [(int, char)] = [];
+    var i = 0;
+    while (i < ps.len()) {
+        let c = ps[i];
+        if (c == '\\' && i + 1 < ps.len()) {
+            items.push((0, ps[i + 1]));
+            i = i + 2;
+            continue;
+        }
+        if (c == '%') {
+            items.push((2, c));
+        } else if (c == '_') {
+            items.push((1, c));
+        } else {
+            items.push((0, c));
+        }
+        i = i + 1;
+    }
+    // greedy with one backtrack point: the last % seen
+    var si = 0;
+    var pi = 0;
+    var star = -1;
+    var mark = 0;
+    while (si < cs.len()) {
+        if (pi < items.len() && (items[pi].0 == 1 || (items[pi].0 == 0 && items[pi].1 == cs[si]))) {
+            si = si + 1;
+            pi = pi + 1;
+        } else if (pi < items.len() && items[pi].0 == 2) {
+            star = pi;
+            mark = si;
+            pi = pi + 1;
+        } else if (star >= 0) {
+            pi = star + 1;
+            mark = mark + 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while (pi < items.len() && items[pi].0 == 2) {
+        pi = pi + 1;
+    }
+    pi == items.len()
+}
+
+/// The scalar functions.
+pub fn call(name: string, a: [Value]) -> Result<Value, SqlError> {
+    // the functions below return NULL on any NULL argument, except where noted
+    let strict = !["concat", "greatest", "least", "random", "nullif", "__distinct", "concat_ws"].contains(
+        name
+    );
+    if (strict) {
+        for v in a {
+            if (is_null(v)) {
+                return Result.Ok(Value.Null);
+            }
+        }
+    }
+    match (name) {
+        "lower" => Result.Ok(Value.Text(text_of(a[0]).to_lower())),
+        "upper" => Result.Ok(Value.Text(text_of(a[0]).to_upper())),
+        "length" => Result.Ok(Value.Int(text_of(a[0]).len())),
+        "char_length" => Result.Ok(Value.Int(text_of(a[0]).len())),
+        "octet_length" => Result.Ok(Value.Int(text_of(a[0]).to_bytes().len())),
+        "abs" => {
+            match (a[0]) {
+                Value.Int(n) => {
+                    if (n == math.MIN_INT) {
+                        return err("22003", "bigint out of range");
+                    }
+                    Result.Ok(Value.Int(math.iabs(n)))
+                },
+                Value.Real(f) => Result.Ok(Value.Real(if (f < 0.0) { -f } else { f })),
+                v => Result.Ok(v),
+            }
+        },
+        "sign" => {
+            match (a[0]) {
+                Value.Int(n) => Result.Ok(Value.Int(math.sign(n))),
+                Value.Real(f) => Result.Ok(Value.Real(if (f > 0.0) {
+                    1.0
+                } else if (f < 0.0) {
+                    -1.0
+                } else {
+                    0.0
+                })),
+                v => Result.Ok(v),
+            }
+        },
+        "nullif" => {
+            if (!is_null(a[0]) && !is_null(a[1]) && compare(a[0], a[1]) == 0) {
+                Result.Ok(Value.Null)
+            } else {
+                Result.Ok(a[0])
+            }
+        },
+        "__distinct" => {
+            let d = if (is_null(a[0]) || is_null(a[1])) {
+                is_null(a[0]) != is_null(a[1])
+            } else {
+                compare(a[0], a[1]) != 0
+            };
+            Result.Ok(Value.Bool(d))
+        },
+        "greatest" => pick(a, 1),
+        "least" => pick(a, -1),
+        "concat" => {
+            var out = "";
+            for v in a {
+                out = out + text_of(v);
+            }
+            Result.Ok(Value.Text(out))
+        },
+        "concat_ws" => {
+            if (is_null(a[0])) {
+                return Result.Ok(Value.Null);
+            }
+            var parts: [string] = [];
+            for i in 1..a.len() {
+                if (!is_null(a[i])) {
+                    parts.push(text_of(a[i]));
+                }
+            }
+            Result.Ok(Value.Text(join(parts, text_of(a[0]))))
+        },
+        "substr" => substr(a),
+        "substring" => substr(a),
+        "left" => {
+            let s = text_of(a[0]);
+            let n = as_int(a[1]);
+            let k = if (n >= 0) { n } else { s.len() + n };
+            Result.Ok(Value.Text(s.substring(0, clamp(k, 0, s.len()))))
+        },
+        "right" => {
+            let s = text_of(a[0]);
+            let n = as_int(a[1]);
+            let k = if (n >= 0) { n } else { s.len() + n };
+            let from = s.len() - clamp(k, 0, s.len());
+            Result.Ok(Value.Text(s.substring(from, s.len())))
+        },
+        "strpos" => {
+            match (text_of(a[0]).index_of(text_of(a[1]))) {
+                Option.Some(i) => Result.Ok(Value.Int(i + 1)),
+                Option.None => Result.Ok(Value.Int(0)),
+            }
+        },
+        "replace" => {
+            // an empty pattern matches nothing (string.replace would insert between characters)
+            let from = text_of(a[1]);
+            if (from == "") {
+                return Result.Ok(a[0]);
+            }
+            Result.Ok(Value.Text(text_of(a[0]).replace(from, text_of(a[2]))))
+        },
+        "repeat" => {
+            let n = as_int(a[1]);
+            let s = text_of(a[0]);
+            if (n * s.len() > 64 * 1024 * 1024) {
+                return err("54000", "requested length too large");
+            }
+            Result.Ok(Value.Text(if (n <= 0) { "" } else { s.repeat(n) }))
+        },
+        "reverse" => {
+            let cs = text_of(a[0]).chars();
+            cs.reverse();
+            Result.Ok(Value.Text(cs.chars_to_string(0, cs.len())))
+        },
+        "trim" => Result.Ok(
+            Value.Text(
+                trim_chars(
+                    text_of(a[0]),
+                    if (a.len() > 1) { text_of(a[1]) } else { " " },
+                    true,
+                    true
+                )
+            )
+        ),
+        "btrim" => Result.Ok(
+            Value.Text(
+                trim_chars(
+                    text_of(a[0]),
+                    if (a.len() > 1) { text_of(a[1]) } else { " " },
+                    true,
+                    true
+                )
+            )
+        ),
+        "ltrim" => Result.Ok(
+            Value.Text(
+                trim_chars(
+                    text_of(a[0]),
+                    if (a.len() > 1) { text_of(a[1]) } else { " " },
+                    true,
+                    false
+                )
+            )
+        ),
+        "rtrim" => Result.Ok(
+            Value.Text(
+                trim_chars(
+                    text_of(a[0]),
+                    if (a.len() > 1) { text_of(a[1]) } else { " " },
+                    false,
+                    true
+                )
+            )
+        ),
+        "lpad" => pad(a, true),
+        "rpad" => pad(a, false),
+        "round" => {
+            match (a[0]) {
+                Value.Int(_) => Result.Ok(a[0]),
+                _ => {
+                    let f = as_float(a[0]);
+                    if (a.len() > 1) {
+                        let p = math.pow(10.0, as_int(a[1]) as float);
+                        Result.Ok(Value.Real(math.round(f * p) / p))
+                    } else {
+                        Result.Ok(Value.Real(round_even(f)))
+                    }
+                },
+            }
+        },
+        "trunc" => {
+            match (a[0]) {
+                Value.Int(_) => Result.Ok(a[0]),
+                _ => Result.Ok(Value.Real(math.trunc(as_float(a[0])))),
+            }
+        },
+        "floor" => Result.Ok(Value.Real(math.floor(as_float(a[0])))),
+        "ceil" => Result.Ok(Value.Real(math.ceil(as_float(a[0])))),
+        "ceiling" => Result.Ok(Value.Real(math.ceil(as_float(a[0])))),
+        "sqrt" => {
+            let f = as_float(a[0]);
+            if (f < 0.0) {
+                return err("2201F", "cannot take square root of a negative number");
+            }
+            Result.Ok(Value.Real(math.sqrt(f)))
+        },
+        "power" => Result.Ok(Value.Real(math.pow(as_float(a[0]), as_float(a[1])))),
+        "pow" => Result.Ok(Value.Real(math.pow(as_float(a[0]), as_float(a[1])))),
+        "exp" => Result.Ok(Value.Real(math.exp(as_float(a[0])))),
+        "ln" => {
+            let f = as_float(a[0]);
+            if (f <= 0.0) {
+                return err("2201E", "cannot take logarithm of zero or a negative number");
+            }
+            Result.Ok(Value.Real(math.ln(f)))
+        },
+        "mod" => arith("%", a[0], a[1], Ty.Int),
+        "pi" => Result.Ok(Value.Real(math.PI)),
+        "random" => Result.Ok(Value.Real((random.below(1 << 53) as float) / 9007199254740992.0)),
+        "md5" => {
+            return err("0A000", "md5() is not supported");
+        },
+        _ => err("42883", "function ${name} does not exist"),
+    }
+}
+
+fn clamp(x: int, lo: int, hi: int) -> int {
+    if (x < lo) {
+        lo
+    } else if (x > hi) {
+        hi
+    } else {
+        x
+    }
+}
+
+// float8 round() is rint(): halves go to the even neighbour.
+fn round_even(f: float) -> float {
+    let r = math.round(f);
+    if (math.abs(f - math.trunc(f)) == 0.5) {
+        let half = r / 2.0;
+        if (math.trunc(half) != half) {
+            return r - if (f > 0.0) { 1.0 } else { -1.0 };
+        }
+    }
+    r
+}
+
+fn pick(a: [Value], dir: int) -> Result<Value, SqlError> {
+    var best = Value.Null;
+    for v in a {
+        if (is_null(v)) {
+            continue;
+        }
+        if (is_null(best) || compare(v, best) * dir > 0) {
+            best = v;
+        }
+    }
+    Result.Ok(best)
+}
+
+fn substr(a: [Value]) -> Result<Value, SqlError> {
+    let cs = text_of(a[0]).chars();
+    // 1-based start; a start before 1 eats into the length, like PostgreSQL
+    let start = as_int(a[1]);
+    var from = start - 1;
+    var to = cs.len();
+    if (a.len() > 2) {
+        let n = as_int(a[2]);
+        if (n < 0) {
+            return err("22011", "negative substring length not allowed");
+        }
+        to = from + n;
+    }
+    from = clamp(from, 0, cs.len());
+    to = clamp(to, from, cs.len());
+    Result.Ok(Value.Text(cs.chars_to_string(from, to)))
+}
+
+fn trim_chars(s: string, set: string, front: bool, back: bool) -> string {
+    let cs = s.chars();
+    let drop = set.chars();
+    var i = 0;
+    var j = cs.len();
+    if (front) {
+        while (i < j && drop.contains(cs[i])) {
+            i = i + 1;
+        }
+    }
+    if (back) {
+        while (j > i && drop.contains(cs[j - 1])) {
+            j = j - 1;
+        }
+    }
+    cs.chars_to_string(i, j)
+}
+
+fn pad(a: [Value], left: bool) -> Result<Value, SqlError> {
+    let s = text_of(a[0]);
+    let n = as_int(a[1]);
+    let fill = if (a.len() > 2) { text_of(a[2]) } else { " " };
+    if (n > 1024 * 1024) {
+        return err("54000", "requested length too large");
+    }
+    if (n <= s.len()) {
+        return Result.Ok(Value.Text(s.substring(0, clamp(n, 0, s.len()))));
+    }
+    if (fill.len() == 0) {
+        return Result.Ok(Value.Text(s));
+    }
+    let need = n - s.len();
+    let filler = fill.repeat(need / fill.len() + 1).substring(0, need);
+    Result.Ok(Value.Text(if (left) { filler + s } else { s + filler }))
+}
+
+// ---- plans
+
+/// Runs a query plan and returns its output rows.
+pub fn run(plan: Plan, ctx: Ctx) -> Result<[[Value]], SqlError> {
+    if (plan.limit.len() > 0) {
+        match (plan.limit[0]) {
+            BExpr.Const(Value.Int(0)) => return Result.Ok([]),
+            _ => { },
+        }
+    }
+    if (plan.set_op != "" || plan.order_pos.len() > 0) {
+        var rows = core(plan, ctx)?;
+        var p = plan;
+        while (p.set_op != "") {
+            let rhs = p.rhs[0];
+            let right = core(rhs, ctx)?;
+            rows = set_combine(p.set_op, p.set_all, rows, right);
+            p = rhs;
+        }
+        let keys = plan.order_pos;
+        if (keys.len() > 0) {
+            rows = sort_by(rows, fn(x: [Value], y: [Value]) -> bool {
+                var r = 0;
+                for k in keys {
+                    r = cmp_key(x[k.0], y[k.0], k.1, k.2);
+                    if (r != 0) {
+                        break;
+                    }
+                }
+                r < 0
+            });
+        }
+        return limit_rows(plan, rows, ctx);
+    }
+    let rows = core(plan, ctx)?;
+    limit_rows(plan, rows, ctx)
+}
+
+fn limit_rows(plan: Plan, rows: [[Value]], ctx: Ctx) -> Result<[[Value]], SqlError> {
+    var from = 0;
+    var n = rows.len();
+    if (plan.offset.len() > 0) {
+        match (eval(plan.offset[0], [], ctx)?) {
+            Value.Int(k) => {
+                if (k < 0) {
+                    return err("2201X", "OFFSET must not be negative");
+                }
+                from = if (k > rows.len()) { rows.len() } else { k };
+            },
+            Value.Null => { },
+            _ => return err("42804", "argument of OFFSET must be type bigint"),
+        }
+    }
+    if (plan.limit.len() > 0) {
+        match (eval(plan.limit[0], [], ctx)?) {
+            Value.Int(k) => {
+                if (k < 0) {
+                    return err("2201W", "LIMIT must not be negative");
+                }
+                n = k;
+            },
+            Value.Null => { },
+            _ => return err("42804", "argument of LIMIT must be type bigint"),
+        }
+    }
+    if (from == 0 && n >= rows.len()) {
+        return Result.Ok(rows);
+    }
+    let to = if (n > rows.len() - from) { rows.len() } else { from + n };
+    Result.Ok(rows.slice(from, to))
+}
+
+fn set_combine(op: string, all: bool, left: [[Value]], right: [[Value]]) -> [[Value]] {
+    if (op == "union") {
+        if (all) {
+            return left + right;
+        }
+        return dedupe(left + right);
+    }
+    let counts: Map<string, int> = Map.new();
+    for r in right {
+        let k = row_key(r);
+        counts.insert(k, counts.get_or(k, 0) + 1);
+    }
+    var out: [[Value]] = [];
+    let emitted: Map<string, bool> = Map.new();
+    for r in left {
+        let k = row_key(r);
+        let c = counts.get_or(k, 0);
+        let keep = if (op == "intersect") { c > 0 } else { c == 0 };
+        if (all) {
+            if (op == "intersect" && c > 0) {
+                counts.insert(k, c - 1);
+                out.push(r);
+            } else if (op == "except") {
+                if (c > 0) {
+                    counts.insert(k, c - 1);
+                } else {
+                    out.push(r);
+                }
+            }
+        } else if (keep && !emitted.contains_key(k)) {
+            emitted.insert(k, true);
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn dedupe(rows: [[Value]]) -> [[Value]] {
+    let seen: Map<string, bool> = Map.new();
+    var out: [[Value]] = [];
+    for r in rows {
+        let k = row_key(r);
+        if (!seen.contains_key(k)) {
+            seen.insert(k, true);
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Orders two values for ORDER BY: negative when `a` goes first.
+pub fn cmp_key(a: Value, b: Value, desc: bool, nulls_first: bool) -> int {
+    let an = is_null(a);
+    let bn = is_null(b);
+    if (an || bn) {
+        if (an && bn) {
+            return 0;
+        }
+        return if (an == nulls_first) { -1 } else { 1 };
+    }
+    let c = compare(a, b);
+    if (desc) {
+        -c
+    } else {
+        c
+    }
+}
+
+/// The rows of a source on its own: a table as the transaction sees it, or a subquery's output.
+fn source_rows(s: Source, ctx: Ctx) -> Result<[[Value]], SqlError> {
+    if (s.sub.len() > 0) {
+        return run(s.sub[0], ctx);
+    }
+    let t = table(ctx.db, s.table)?;
+    var out: [[Value]] = [];
+    for (_, vals) in scan(ctx.txn, t) {
+        out.push(vals);
+    }
+    Result.Ok(out)
+}
+
+fn index_of_name(t: Table, name: string) -> int {
+    var i = 0;
+    for ix in t.indexes {
+        if (ix.name == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn all_true(conds: [BExpr], row: [Value], ctx: Ctx) -> Result<bool, SqlError> {
+    for c in conds {
+        if (!truth(eval(c, row, ctx)?)) {
+            return Result.Ok(false);
+        }
+    }
+    Result.Ok(true)
+}
+
+fn nulls(n: int) -> [Value] {
+    var out: [Value] = [];
+    for _ in 0..n {
+        out.push(Value.Null);
+    }
+    out
+}
+
+// The key of a list of expressions over a row; None when one of them is NULL (no match).
+fn eval_key(es: [BExpr], row: [Value], ctx: Ctx) -> Result<Option<string>, SqlError> {
+    var vals: [Value] = [];
+    for e in es {
+        let v = eval(e, row, ctx)?;
+        if (is_null(v)) {
+            return Result.Ok(Option.None);
+        }
+        vals.push(v);
+    }
+    Result.Ok(Option.Some(row_key(vals)))
+}
+
+/// The joined rows of the FROM clause, filtered by WHERE.
+pub fn joined(plan: Plan, ctx: Ctx) -> Result<[[Value]], SqlError> {
+    if (plan.never) {
+        return Result.Ok([]);
+    }
+    var rows: [[Value]] = [[]];
+    for s in plan.sources {
+        var next: [[Value]] = [];
+        let kind = s.access.kind;
+        if (kind == "probe") {
+            let t = table(ctx.db, s.table)?;
+            let ix = t.indexes[index_of_name(t, s.access.index)];
+            for left in rows {
+                var matched = false;
+                match (eval_key(s.access.keys, left, ctx)?) {
+                    Option.Some(k) => {
+                        for (_, vals) in probe(ctx.txn, t, ix, k) {
+                            let row = left + vals;
+                            if (all_true(s.on, row, ctx)?) {
+                                matched = true;
+                                next.push(row);
+                            }
+                        }
+                    },
+                    Option.None => { },
+                }
+                if (!matched && s.join == "left") {
+                    next.push(left + nulls(s.width));
+                }
+            }
+        } else if (kind == "hash") {
+            let inner = source_rows(s, ctx)?;
+            let buckets: Map<string, [[Value]]> = Map.new();
+            for r in inner {
+                // the right key's columns are positions in the joined row: give it a padded row
+                let padded = nulls(s.base) + r;
+                match (eval_key(s.access.key_right, padded, ctx)?) {
+                    Option.Some(k) => {
+                        match (buckets.get(k)) {
+                            Option.Some(b) => b.push(r),
+                            Option.None => buckets.insert(k, [r]),
+                        }
+                    },
+                    Option.None => { },
+                }
+            }
+            for left in rows {
+                var matched = false;
+                match (eval_key(s.access.key_left, left, ctx)?) {
+                    Option.Some(k) => {
+                        for r in buckets.get_or(k, []) {
+                            let row = left + r;
+                            if (all_true(s.on, row, ctx)?) {
+                                matched = true;
+                                next.push(row);
+                            }
+                        }
+                    },
+                    Option.None => { },
+                }
+                if (!matched && s.join == "left") {
+                    next.push(left + nulls(s.width));
+                }
+            }
+        } else {
+            let inner = source_rows(s, ctx)?;
+            for left in rows {
+                var matched = false;
+                for r in inner {
+                    let row = left + r;
+                    if (all_true(s.on, row, ctx)?) {
+                        matched = true;
+                        next.push(row);
+                    }
+                }
+                if (!matched && s.join == "left") {
+                    next.push(left + nulls(s.width));
+                }
+            }
+        }
+        if (s.filter.len() > 0) {
+            var kept: [[Value]] = [];
+            for r in next {
+                if (all_true(s.filter, r, ctx)?) {
+                    kept.push(r);
+                }
+            }
+            next = kept;
+        }
+        rows = next;
+    }
+    if (plan.where_.len() > 0) {
+        var kept: [[Value]] = [];
+        for r in rows {
+            if (all_true(plan.where_, r, ctx)?) {
+                kept.push(r);
+            }
+        }
+        rows = kept;
+    }
+    Result.Ok(rows)
+}
+
+// One aggregate's running state.
+struct Acc {
+    count: int,
+    sum_i: int,
+    sum_f: float,
+    floats: bool,
+    best: Value,
+    seen: Map<string, bool>,
+    parts: [string],
+    all: bool,
+    any: bool,
+}
+
+fn new_acc() -> Acc {
+    Acc {
+        count: 0,
+        sum_i: 0,
+        sum_f: 0.0,
+        floats: false,
+        best: Value.Null,
+        seen: Map.new(),
+        parts: [],
+        all: true,
+        any: false
+    }
+}
+
+fn feed(spec: AggSpec, acc: Acc, row: [Value], ctx: Ctx) -> Result<int, SqlError> {
+    if (spec.star) {
+        acc.count = acc.count + 1;
+        return Result.Ok(0);
+    }
+    let v = eval(spec.args[0], row, ctx)?;
+    if (is_null(v)) {
+        return Result.Ok(0);
+    }
+    if (spec.distinct) {
+        let k = key_of(v);
+        if (acc.seen.contains_key(k)) {
+            return Result.Ok(0);
+        }
+        acc.seen.insert(k, true);
+    }
+    acc.count = acc.count + 1;
+    match (spec.name) {
+        "sum" => add_sum(acc, v)?,
+        "avg" => add_sum(acc, v)?,
+        "min" => {
+            if (is_null(acc.best) || compare(v, acc.best) < 0) {
+                acc.best = v;
+            }
+            0
+        },
+        "max" => {
+            if (is_null(acc.best) || compare(v, acc.best) > 0) {
+                acc.best = v;
+            }
+            0
+        },
+        "string_agg" => {
+            acc.parts.push(to_text(v).unwrap_or(""));
+            if (acc.parts.len() == 1) {
+                acc.best = eval(spec.args[1], row, ctx)?;
+            }
+            0
+        },
+        "bool_and" => {
+            acc.all = acc.all && truth(v);
+            0
+        },
+        "every" => {
+            acc.all = acc.all && truth(v);
+            0
+        },
+        "bool_or" => {
+            acc.any = acc.any || truth(v);
+            0
+        },
+        _ => 0,
+    }
+    Result.Ok(0)
+}
+
+fn add_sum(acc: Acc, v: Value) -> Result<int, SqlError> {
+    match (v) {
+        Value.Int(n) => {
+            match (math.checked_add(acc.sum_i, n)) {
+                Option.Some(s) => acc.sum_i = s,
+                Option.None => return err("22003", "bigint out of range"),
+            }
+            acc.sum_f = acc.sum_f + (n as float);
+        },
+        Value.Real(f) => {
+            acc.floats = true;
+            acc.sum_f = acc.sum_f + f;
+        },
+        _ => { },
+    }
+    Result.Ok(0)
+}
+
+fn finish(spec: AggSpec, acc: Acc) -> Value {
+    match (spec.name) {
+        "count" => Value.Int(acc.count),
+        "sum" => {
+            if (acc.count == 0) {
+                Value.Null
+            } else if (acc.floats) {
+                Value.Real(acc.sum_f)
+            } else {
+                Value.Int(acc.sum_i)
+            }
+        },
+        "avg" => {
+            if (acc.count == 0) {
+                Value.Null
+            } else if (acc.floats) {
+                Value.Real(acc.sum_f / (acc.count as float))
+            } else {
+                // exact integer sum, then one division
+                Value.Real((acc.sum_i as float) / (acc.count as float))
+            }
+        },
+        "string_agg" => {
+            if (acc.count == 0) {
+                Value.Null
+            } else {
+                Value.Text(join(acc.parts, to_text(acc.best).unwrap_or("")))
+            }
+        },
+        "bool_and" => if (acc.count == 0) { Value.Null } else { Value.Bool(acc.all) },
+        "every" => if (acc.count == 0) { Value.Null } else { Value.Bool(acc.all) },
+        "bool_or" => if (acc.count == 0) { Value.Null } else { Value.Bool(acc.any) },
+        _ => acc.best,
+    }
+}
+
+// The rows of a grouped query: the group keys, then one value per aggregate.
+fn grouped(plan: Plan, rows: [[Value]], ctx: Ctx) -> Result<[[Value]], SqlError> {
+    let index: Map<string, int> = Map.new();
+    var keys: [[Value]] = [];
+    var accs: [[Acc]] = [];
+    for r in rows {
+        var kv: [Value] = [];
+        for g in plan.group_keys {
+            kv.push(eval(g, r, ctx)?);
+        }
+        let k = row_key(kv);
+        let gi = match (index.get(k)) {
+            Option.Some(i) => i,
+            Option.None => {
+                index.insert(k, keys.len());
+                keys.push(kv);
+                var fresh: [Acc] = [];
+                for _ in plan.aggs {
+                    fresh.push(new_acc());
+                }
+                accs.push(fresh);
+                keys.len() - 1
+            },
+        };
+        var j = 0;
+        for spec in plan.aggs {
+            feed(spec, accs[gi][j], r, ctx)?;
+            j = j + 1;
+        }
+    }
+    // an aggregate without GROUP BY makes one row even from no rows
+    if (keys.len() == 0 && plan.group_keys.len() == 0) {
+        keys.push([]);
+        var fresh: [Acc] = [];
+        for _ in plan.aggs {
+            fresh.push(new_acc());
+        }
+        accs.push(fresh);
+    }
+    var out: [[Value]] = [];
+    for gi in 0..keys.len() {
+        var row = keys[gi];
+        var j = 0;
+        for spec in plan.aggs {
+            row.push(finish(spec, accs[gi][j]));
+            j = j + 1;
+        }
+        if (all_true(plan.having, row, ctx)?) {
+            out.push(row);
+        }
+    }
+    Result.Ok(out)
+}
+
+// A query without its set operations, ORDER BY of a set operation, LIMIT and OFFSET.
+fn core(plan: Plan, ctx: Ctx) -> Result<[[Value]], SqlError> {
+    var rows = joined(plan, ctx)?;
+    if (plan.grouped) {
+        rows = grouped(plan, rows, ctx)?;
+    }
+    var outs: [([Value], [Value])] = [];
+    for r in rows {
+        var o: [Value] = [];
+        for e in plan.outputs {
+            o.push(eval(e, r, ctx)?);
+        }
+        var k: [Value] = [];
+        for s in plan.order {
+            k.push(eval(s.expr, r, ctx)?);
+        }
+        outs.push((o, k));
+    }
+    if (plan.distinct) {
+        let seen: Map<string, bool> = Map.new();
+        var kept: [([Value], [Value])] = [];
+        for p in outs {
+            let k = row_key(p.0);
+            if (!seen.contains_key(k)) {
+                seen.insert(k, true);
+                kept.push(p);
+            }
+        }
+        outs = kept;
+    }
+    let keep = top_n(plan, ctx)?;
+    if (plan.order.len() > 0 && keep >= 0 && keep < outs.len() / 4) {
+        outs = best(outs, plan.order, keep);
+    } else if (plan.order.len() > 0) {
+        let order = plan.order;
+        outs = sort_by(outs, fn(x: ([Value], [Value]), y: ([Value], [Value])) -> bool {
+            var r = 0;
+            var i = 0;
+            for s in order {
+                r = cmp_key(x.1[i], y.1[i], s.desc, s.nulls_first);
+                if (r != 0) {
+                    break;
+                }
+                i = i + 1;
+            }
+            r < 0
+        });
+    }
+    var out: [[Value]] = [];
+    for p in outs {
+        out.push(p.0);
+    }
+    Result.Ok(out)
+}
+
+fn row_less(x: ([Value], [Value]), y: ([Value], [Value]), order: [SortKey]) -> bool {
+    var i = 0;
+    for s in order {
+        let r = cmp_key(x.1[i], y.1[i], s.desc, s.nulls_first);
+        if (r != 0) {
+            return r < 0;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// LIMIT + OFFSET as a constant, when the query has no DISTINCT: how many rows the sort must keep
+// (-1 = all).
+fn top_n(plan: Plan, ctx: Ctx) -> Result<int, SqlError> {
+    if (plan.limit.len() == 0 || plan.distinct || plan.set_op != "") {
+        return Result.Ok(-1);
+    }
+    let n = match (plan.limit[0]) {
+        BExpr.Const(Value.Int(n)) => n,
+        _ => return Result.Ok(-1),
+    };
+    var off = 0;
+    if (plan.offset.len() > 0) {
+        off = match (plan.offset[0]) {
+            BExpr.Const(Value.Int(k)) => k,
+            _ => return Result.Ok(-1),
+        };
+    }
+    if (n < 0 || off < 0) {
+        return Result.Ok(-1);
+    }
+    Result.Ok(n + off)
+}
+
+// The first `k` rows in sort order, without sorting them all: a sorted window of k, each row
+// placed by binary search. Ties keep arrival order, as the stable sort does.
+fn best(rows: [([Value], [Value])], order: [SortKey], k: int) -> [([Value], [Value])] {
+    var top: [([Value], [Value])] = [];
+    if (k == 0) {
+        return top;
+    }
+    for r in rows {
+        if (top.len() == k && !row_less(r, top[k - 1], order)) {
+            continue;
+        }
+        // the first position whose row sorts after r
+        var lo = 0;
+        var hi = top.len();
+        while (lo < hi) {
+            let mid = (lo + hi) / 2;
+            if (row_less(r, top[mid], order)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (top.len() < k) {
+            top.push(r);
+        }
+        var j = top.len() - 1;
+        while (j > lo) {
+            top[j] = top[j - 1];
+            j = j - 1;
+        }
+        top[lo] = r;
+    }
+    top
+}
+
+/// The output name of a float for EXPLAIN-like text (kept here so callers need not import value).
+pub fn show_float(f: float) -> string {
+    fmt_float(f)
+}

@@ -1,0 +1,384 @@
+//! SQL values and types: what a cell holds, how it compares, how it reads from and prints to the
+//! PostgreSQL text format.
+
+import std/math;
+
+/// A column or expression type. `Unknown` is an untyped string literal or parameter: it takes the
+/// type of whatever it meets (`'5' = id`, `$1` in `WHERE id = $1`).
+pub enum Ty {
+    Int,
+    Real,
+    Text,
+    Bool,
+    Unknown,
+}
+
+pub enum Value {
+    Null,
+    Int(int),
+    Real(float),
+    Text(string),
+    Bool(bool),
+}
+
+/// An error with its SQLSTATE, the way PostgreSQL reports one.
+pub struct SqlError {
+    code: string,
+    message: string,
+}
+
+pub fn err<T>(code: string, message: string) -> Result<T, SqlError> {
+    Result.Err(SqlError { code: code, message: message })
+}
+
+pub fn ty_name(t: Ty) -> string {
+    match (t) {
+        Ty.Int => "bigint",
+        Ty.Real => "double precision",
+        Ty.Text => "text",
+        Ty.Bool => "boolean",
+        Ty.Unknown => "unknown",
+    }
+}
+
+/// The PostgreSQL type oid a client sees in a RowDescription.
+pub fn ty_oid(t: Ty) -> int {
+    match (t) {
+        Ty.Int => 20,
+        Ty.Real => 701,
+        Ty.Text => 25,
+        Ty.Bool => 16,
+        Ty.Unknown => 25,
+    }
+}
+
+pub fn ty_len(t: Ty) -> int {
+    match (t) {
+        Ty.Int => 8,
+        Ty.Real => 8,
+        Ty.Bool => 1,
+        _ => -1,
+    }
+}
+
+pub fn same_ty(a: Ty, b: Ty) -> bool {
+    ty_code(a) == ty_code(b)
+}
+
+pub fn ty_code(t: Ty) -> int {
+    match (t) {
+        Ty.Int => 1,
+        Ty.Real => 2,
+        Ty.Text => 3,
+        Ty.Bool => 4,
+        Ty.Unknown => 0,
+    }
+}
+
+pub fn ty_from_code(c: int) -> Ty {
+    match (c) {
+        1 => Ty.Int,
+        2 => Ty.Real,
+        3 => Ty.Text,
+        4 => Ty.Bool,
+        _ => Ty.Unknown,
+    }
+}
+
+/// A type name as written in DDL or a cast.
+pub fn parse_ty(name: string) -> Option<Ty> {
+    match (name.to_lower()) {
+        "int" => Option.Some(Ty.Int),
+        "integer" => Option.Some(Ty.Int),
+        "bigint" => Option.Some(Ty.Int),
+        "int8" => Option.Some(Ty.Int),
+        "int4" => Option.Some(Ty.Int),
+        "smallint" => Option.Some(Ty.Int),
+        "serial" => Option.Some(Ty.Int),
+        "bigserial" => Option.Some(Ty.Int),
+        "real" => Option.Some(Ty.Real),
+        "float" => Option.Some(Ty.Real),
+        "float8" => Option.Some(Ty.Real),
+        "double" => Option.Some(Ty.Real),
+        "numeric" => Option.Some(Ty.Real),
+        "text" => Option.Some(Ty.Text),
+        "varchar" => Option.Some(Ty.Text),
+        "char" => Option.Some(Ty.Text),
+        "bool" => Option.Some(Ty.Bool),
+        "boolean" => Option.Some(Ty.Bool),
+        _ => Option.None,
+    }
+}
+
+pub fn is_null(v: Value) -> bool {
+    match (v) {
+        Value.Null => true,
+        _ => false,
+    }
+}
+
+/// The type a value carries (Null has none: `Unknown`).
+pub fn value_ty(v: Value) -> Ty {
+    match (v) {
+        Value.Null => Ty.Unknown,
+        Value.Int(_) => Ty.Int,
+        Value.Real(_) => Ty.Real,
+        Value.Text(_) => Ty.Text,
+        Value.Bool(_) => Ty.Bool,
+    }
+}
+
+/// Reads `s` as a value of type `t`, the way a PostgreSQL input function does.
+pub fn parse_as(s: string, t: Ty) -> Result<Value, SqlError> {
+    match (t) {
+        Ty.Int => {
+            let x = s.trim();
+            match (parse_int(x.strip_prefix("+").unwrap_or(x))) {
+                Option.Some(n) => Result.Ok(Value.Int(n)),
+                Option.None => {
+                    if (looks_integral(x)) {
+                        err("22003", "value \"${s}\" is out of range for type bigint")
+                    } else {
+                        err("22P02", "invalid input syntax for type bigint: \"${s}\"")
+                    }
+                },
+            }
+        },
+        Ty.Real => {
+            let x = s.trim().to_lower();
+            match (x) {
+                "infinity" => Result.Ok(Value.Real(1.0 / 0.0)),
+                "inf" => Result.Ok(Value.Real(1.0 / 0.0)),
+                "+infinity" => Result.Ok(Value.Real(1.0 / 0.0)),
+                "-infinity" => Result.Ok(Value.Real(-1.0 / 0.0)),
+                "-inf" => Result.Ok(Value.Real(-1.0 / 0.0)),
+                "nan" => Result.Ok(Value.Real(0.0 / 0.0)),
+                _ => {
+                    if (x.len() > 0 && looks_numeric(x)) {
+                        match (parse_float(x)) {
+                            Option.Some(f) => Result.Ok(Value.Real(f)),
+                            Option.None => err("22P02", "invalid input syntax for type double precision: \"${s}\""),
+                        }
+                    } else {
+                        err("22P02", "invalid input syntax for type double precision: \"${s}\"")
+                    }
+                },
+            }
+        },
+        Ty.Bool => {
+            match (s.trim().to_lower()) {
+                "t" => Result.Ok(Value.Bool(true)),
+                "true" => Result.Ok(Value.Bool(true)),
+                "yes" => Result.Ok(Value.Bool(true)),
+                "on" => Result.Ok(Value.Bool(true)),
+                "1" => Result.Ok(Value.Bool(true)),
+                "f" => Result.Ok(Value.Bool(false)),
+                "false" => Result.Ok(Value.Bool(false)),
+                "no" => Result.Ok(Value.Bool(false)),
+                "off" => Result.Ok(Value.Bool(false)),
+                "0" => Result.Ok(Value.Bool(false)),
+                _ => err("22P02", "invalid input syntax for type boolean: \"${s}\""),
+            }
+        },
+        _ => Result.Ok(Value.Text(s)),
+    }
+}
+
+fn looks_integral(x: string) -> bool {
+    var digits = 0;
+    var i = 0;
+    for c in x.chars() {
+        if (c >= '0' && c <= '9') {
+            digits = digits + 1;
+        } else if (!(i == 0 && (c == '-' || c == '+'))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    digits > 0
+}
+
+// parse_float takes "inf", "nan" and padding; SQL only takes digits, a point and an exponent.
+fn looks_numeric(x: string) -> bool {
+    var digits = 0;
+    for c in x.chars() {
+        if (c >= '0' && c <= '9') {
+            digits = digits + 1;
+        } else if (!['.', 'e', '-', '+'].contains(c)) {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+/// Converts `v` to type `t` (a CAST, or an assignment into a column).
+pub fn cast(v: Value, t: Ty) -> Result<Value, SqlError> {
+    match (v) {
+        Value.Null => Result.Ok(Value.Null),
+        Value.Int(n) => match (t) {
+            Ty.Int => Result.Ok(v),
+            Ty.Real => Result.Ok(Value.Real(n as float)),
+            Ty.Bool => Result.Ok(Value.Bool(n != 0)),
+            _ => Result.Ok(Value.Text(to_string(n))),
+        },
+        Value.Real(f) => match (t) {
+            Ty.Real => Result.Ok(v),
+            Ty.Int => {
+                if (f != f || f >= 9.223372036854776e18 || f < -9.223372036854776e18) {
+                    err("22003", "bigint out of range")
+                } else {
+                    Result.Ok(Value.Int(math.round(f) as int))
+                }
+            },
+            Ty.Bool => err("42846", "cannot cast type double precision to boolean"),
+            _ => Result.Ok(Value.Text(fmt_float(f))),
+        },
+        Value.Bool(b) => match (t) {
+            Ty.Bool => Result.Ok(v),
+            Ty.Int => Result.Ok(Value.Int(if (b) { 1 } else { 0 })),
+            Ty.Real => err("42846", "cannot cast type boolean to double precision"),
+            _ => Result.Ok(Value.Text(if (b) { "true" } else { "false" })),
+        },
+        Value.Text(s) => match (t) {
+            Ty.Text => Result.Ok(v),
+            Ty.Unknown => Result.Ok(v),
+            _ => parse_as(s, t),
+        },
+    }
+}
+
+/// The PostgreSQL text output of a value (`None` for NULL).
+pub fn to_text(v: Value) -> Option<string> {
+    match (v) {
+        Value.Null => Option.None,
+        Value.Int(n) => Option.Some(to_string(n)),
+        Value.Real(f) => Option.Some(fmt_float(f)),
+        Value.Text(s) => Option.Some(s),
+        Value.Bool(b) => Option.Some(if (b) { "t" } else { "f" }),
+    }
+}
+
+/// A float the way PostgreSQL 12+ prints a float8: the shortest digits that read back the same,
+/// in exponent form when the exponent is below -4 or at least 15 (`1e+15`, `1e-05`).
+pub fn fmt_float(f: float) -> string {
+    if (f != f) {
+        return "NaN";
+    }
+    if (f == 1.0 / 0.0) {
+        return "Infinity";
+    }
+    if (f == -1.0 / 0.0) {
+        return "-Infinity";
+    }
+    // to_string gives the shortest digits, but always positional ("1e100" is 101 characters).
+    let s = to_string(f);
+    let neg = s.starts_with("-");
+    let body = if (neg) { s.substring(1, s.len()) } else { s };
+    let point = body.index_of(".").unwrap_or(body.len());
+    let all = body.replace(".", "");
+    // the digits without leading zeros, and the decimal exponent of the first one
+    var lead = 0;
+    while (lead < all.len() && all[lead] == '0') {
+        lead = lead + 1;
+    }
+    if (lead == all.len()) {
+        return if (neg) { "-0" } else { "0" };
+    }
+    var end = all.len();
+    while (end > lead && all[end - 1] == '0') {
+        end = end - 1;
+    }
+    let digits = all.substring(lead, end);
+    let e = point - lead - 1;
+    let sign = if (neg) { "-" } else { "" };
+    if (e < -4 || e >= 15) {
+        let mant = if (digits.len() > 1) {
+            digits.substring(0, 1) + "." + digits.substring(1, digits.len())
+        } else {
+            digits
+        };
+        let ae = if (e < 0) { -e } else { e };
+        let es = if (ae < 10) { "0${ae}" } else { to_string(ae) };
+        return sign + mant + "e" + if (e < 0) { "-" } else { "+" } + es;
+    }
+    if (e < 0) {
+        return sign + "0." + "0".repeat(-e - 1) + digits;
+    }
+    if (digits.len() <= e + 1) {
+        return sign + digits + "0".repeat(e + 1 - digits.len());
+    }
+    sign + digits.substring(0, e + 1) + "." + digits.substring(e + 1, digits.len())
+}
+
+/// Orders two non-null values of comparable types: negative, zero or positive.
+pub fn compare(a: Value, b: Value) -> int {
+    match ((a, b)) {
+        (Value.Int(x), Value.Int(y)) => if (x < y) { -1 } else if (x > y) { 1 } else { 0 },
+        (Value.Real(x), Value.Real(y)) => cmp_float(x, y),
+        (Value.Int(x), Value.Real(y)) => cmp_float(x as float, y),
+        (Value.Real(x), Value.Int(y)) => cmp_float(x, y as float),
+        (Value.Text(x), Value.Text(y)) => if (x < y) { -1 } else if (x > y) { 1 } else { 0 },
+        (Value.Bool(x), Value.Bool(y)) => {
+            if (x == y) {
+                0
+            } else if (x) {
+                1
+            } else {
+                -1
+            }
+        },
+        (Value.Null, Value.Null) => 0,
+        (Value.Null, _) => 1,
+        (_, Value.Null) => -1,
+        _ => ty_code(value_ty(a)) - ty_code(value_ty(b)),
+    }
+}
+
+// PostgreSQL orders NaN above every other float and equal to itself.
+fn cmp_float(x: float, y: float) -> int {
+    let xn = x != x;
+    let yn = y != y;
+    if (xn || yn) {
+        return if (xn && yn) { 0 } else if (xn) { 1 } else { -1 };
+    }
+    if (x < y) {
+        -1
+    } else if (x > y) {
+        1
+    } else {
+        0
+    }
+}
+
+/// A key that is equal for equal values (hash indexes, GROUP BY, DISTINCT). Ints and floats of
+/// the same number share a key, like `=` says.
+pub fn key_of(v: Value) -> string {
+    match (v) {
+        Value.Null => "n",
+        Value.Int(n) => "i${n}",
+        Value.Real(f) => {
+            if (f == f
+                && f >= -9007199254740992.0
+                && f <= 9007199254740992.0
+                && math.trunc(f) == f) {
+                "i${f as int}"
+            } else if (f != f) {
+                "fNaN"
+            } else {
+                "f${to_string(f)}"
+            }
+        },
+        Value.Text(s) => "s${s}",
+        Value.Bool(b) => if (b) { "bt" } else { "bf" },
+    }
+}
+
+/// The key of a whole row of values.
+pub fn row_key(vs: [Value]) -> string {
+    var out = "";
+    for v in vs {
+        let k = key_of(v);
+        out = out + "${k.len()}:" + k;
+    }
+    out
+}
