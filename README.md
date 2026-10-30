@@ -164,7 +164,7 @@ Unos 580 bytes por fila: cada celda es un valor de un enum dentro de un array.
 
 ## Hallazgos de dogfood
 
-En `../findings/open/raysql-1.27.85.md`. Re-medido con 1.27.86 y db 0.7.0: #298, #299, #301 y #303 arreglados, y sus rodeos quitados (`fmt_float` es ahora `math.format_float`, el top-N usa `insert_at`, el test de NULL usa `query_opt`); #300 parcial (`query_opt`); #302 documentado.
+En `../findings/open/raysql-1.27.85.md`. Re-medido con 1.27.86 y db 0.7.0: #298, #299, #301 y #303 arreglados, y sus rodeos quitados (`fmt_float` es ahora `math.format_float`, el top-N usa `insert_at`, el test de NULL usa `query_opt`); #300 parcial con db 0.7.1 (`query_opt`/`exec_opt` y doc en inglés; falta la versión con pool); #302 documentado.
 
 Lo que se encontró con 1.27.85:
 

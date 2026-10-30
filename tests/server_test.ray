@@ -103,6 +103,20 @@ fn postgres_clients_talk_to_raysql() {
     );
     assert_eq(tags[1][0], Option.Some(""));
     assert_eq(tags[2][0], Option.None);
+    // and a NULL parameter goes in with exec_opt
+    must(postgres.exec(c, "create table opt (a text, b text)", []), "create opt");
+    assert_eq(
+        must(
+            postgres.exec_opt(c, "insert into opt values ($1, $2)", [Option.None, Option.Some("")]),
+            "exec_opt"
+        ),
+        1
+    );
+    assert_eq(
+        must(postgres.query_opt(c, "select a, b, a is null from opt", []), "opt"),
+        [[Option.None, Option.Some(""), Option.Some("t")]]
+    );
+    must(postgres.exec(c, "drop table opt", []), "drop opt");
     let one = must(
         postgres.query(c, "select count(*), sum(price) from items where name like $1", ["%p%"]),
         "like"

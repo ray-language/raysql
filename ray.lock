@@ -3,9 +3,9 @@
 
 [db]
 url = "https://github.com/ray-language/db"
-ref = "v0.7.0"
-commit = "263551b758b5ce4568841628b188688a67ad0c2a"
-hash = "sha256:7e12a3e40dc703cd7bf98838a1cb3d928c230cff3462069016dc550a477d4b48"
+ref = "v0.7.1"
+commit = "4e5c94a33f34955b352ba104f170ff5d38f6f50e"
+hash = "sha256:dab03aca413c3ddbc4f9f9ee46e1b234d1d4721113fe121512a9624113dcf881"
 
 [net]
 url = "https://github.com/ray-language/net"
