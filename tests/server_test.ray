@@ -156,6 +156,24 @@ fn postgres_clients_talk_to_raysql() {
     );
     assert_eq(after.len(), 3);
     assert_eq(after[0][1], "3");
+    // NULL and '' apart through the pool too
+    must(postgres.pool_exec(p, "create table popt (a text, b text)", []), "create popt");
+    assert_eq(
+        must(
+            postgres.pool_exec_opt(
+                p,
+                "insert into popt values ($1, $2)",
+                [Option.None, Option.Some("")]
+            ),
+            "pool_exec_opt"
+        ),
+        1
+    );
+    assert_eq(
+        must(postgres.pool_query_opt(p, "select a, b from popt", []), "pool_query_opt"),
+        [[Option.None, Option.Some("")]]
+    );
+    must(postgres.pool_exec(p, "drop table popt", []), "drop popt");
     postgres.pool_close(p);
 
     // concurrent clients, each on its own connection
