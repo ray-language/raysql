@@ -1,0 +1,117 @@
+// raysql over MCP: a real raysql with two tables, read through the MCP provider as a client
+// would (JSON-RPC lines in, lines out). Writes never reach the database.
+
+import std/fs;
+import std/json;
+import db/postgres;
+import mcp/serve;
+import config;
+import mcpserver;
+import server;
+
+fn rpc(id: int, method: string, params: string) -> string {
+    `{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`
+}
+
+fn call(p: serve.Provider, tool: string, args: string) -> (string, bool) {
+    let line = serve.handle(p, rpc(1, "tools/call", `{"name":"${tool}","arguments":${args}}`))
+        .unwrap();
+    let r = json.member(json.parse(line).unwrap(), "result").unwrap();
+    let content = json.get_array(r, "content").unwrap();
+    (json.get_string(content[0], "text").unwrap(), json.get_bool(r, "isError").unwrap_or(false))
+}
+
+@test
+fn refuses_anything_that_writes() {
+    assert_eq(mcpserver.refusal("select 1"), "");
+    assert_eq(mcpserver.refusal("explain select * from t"), "");
+    assert_eq(mcpserver.refusal("show tables"), "");
+    let no = "only SELECT, EXPLAIN and SHOW are allowed here: this tool never writes";
+    assert_eq(mcpserver.refusal("delete from t"), no);
+    assert_eq(mcpserver.refusal("drop table t"), no);
+    assert_eq(mcpserver.refusal("begin"), no);
+    assert(mcpserver.refusal("select 1; delete from t").contains("multiple commands"));
+    assert_eq(mcpserver.refusal("  "), "the statement is empty");
+    assert(mcpserver.refusal("selec 1").starts_with("42601"));
+}
+
+@test
+fn an_agent_lists_tables_and_reads() {
+    let dir = fs.make_temp_dir("raysql-mcp").unwrap();
+    var cfg = config.defaults();
+    cfg.port = 0;
+    cfg.data = "${dir}/data";
+    cfg.users.insert("app", config.verifier_of("s3cret"));
+    let s = server.start(cfg).unwrap();
+    let c = postgres.connect("127.0.0.1", s.port, "app", "s3cret", "app", "n1").unwrap();
+    postgres.exec(c, "create table users (id bigserial primary key, name text not null, email text unique)", [])
+        .unwrap();
+    postgres.exec(c, "create table orders (id bigserial primary key, user_id bigint, total double precision default 0)", [])
+        .unwrap();
+    postgres.exec(c, "create index orders_user on orders (user_id)", []).unwrap();
+    postgres.exec(c, "insert into users (name, email) values ('ana', 'ana@x'), ('bob', null)", [])
+        .unwrap();
+    postgres.exec(c, "insert into orders (user_id, total) values (1, 10.5), (1, 4), (2, 7)", [])
+        .unwrap();
+
+    let p = mcpserver.build(
+        mcpserver.Target {
+            host: "127.0.0.1",
+            port: s.port,
+            user: "app",
+            password: "s3cret",
+            database: "app"
+        }
+    );
+    let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
+    assert(list.contains(`"name":"list_tables"`));
+    assert(list.contains(`"name":"query"`));
+    assert(!list.contains(`"readOnlyHint":false`));
+
+    let (tables, _) = call(p, "list_tables", "{}");
+    assert_eq(
+        tables,
+        "orders (3 rows): id bigserial, user_id bigint, total double precision default 0\n  indexes: orders_pkey (id) unique; orders_user (user_id)\nusers (2 rows): id bigserial, name text not null, email text\n  indexes: users_pkey (id) unique; users_email_key (email) unique"
+    );
+
+    let (rows, failed) = call(
+        p,
+        "query",
+        `{"sql":"select u.name, sum(o.total) as spent from users u join orders o on o.user_id = u.id group by u.name order by u.name"}`
+    );
+    assert(!failed);
+    assert_eq(rows, "name\tspent\nana\t14.5\nbob\t7\n(2 row(s))");
+    let (one, _) = call(
+        p,
+        "query",
+        `{"sql":"select email from users where name = $1","params":["bob"]}`
+    );
+    assert_eq(one, "email\nNULL\n(1 row(s))");
+    let (cut, _) = call(p, "query", `{"sql":"select id from orders order by id","max_rows":2}`);
+    assert_eq(cut, "id\n1\n2\n(3 row(s), showing 2)");
+
+    let (no, refused) = call(p, "query", `{"sql":"delete from users"}`);
+    assert(refused);
+    assert(no.contains("never writes"));
+    let (count, _) = call(p, "query", `{"sql":"select count(*) as n from users"}`);
+    assert_eq(count, "n\n2\n(1 row(s))");
+    let (bad, bad_failed) = call(p, "query", `{"sql":"select nope from users"}`);
+    assert(bad_failed);
+    assert(bad.contains("nope"));
+
+    let wrong = mcpserver.build(
+        mcpserver.Target {
+            host: "127.0.0.1",
+            port: s.port,
+            user: "app",
+            password: "wrong",
+            database: "app"
+        }
+    );
+    let (denied, denied_failed) = call(wrong, "list_tables", "{}");
+    assert(denied_failed);
+    assert(denied.starts_with("raysql at 127.0.0.1:"));
+    postgres.disconnect(c);
+    server.stop(s);
+    fs.remove_all(dir);
+}

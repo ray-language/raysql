@@ -6,6 +6,8 @@ import net/webserver;
 import server;
 import config;
 import pgwire;
+import mcpserver;
+import mcp/serve;
 
 const VERSION: string = "0.1.0";
 
@@ -14,6 +16,9 @@ fn usage() -> string {
 
   raysql serve [--config raysql.toml]
   raysql passwd NAME          reads a password from stdin, prints a [users] entry
+  raysql mcp [--host H] [--port 5544] [--user app] [--db app]
+                              MCP over stdio for an agent: tables and read-only queries
+                              (the password comes from RAYSQL_PASSWORD)
   raysql version
 `
 }
@@ -70,6 +75,19 @@ fn main() -> int {
     let r = match (argv[0]) {
         "serve" => serve(argv),
         "passwd" => passwd(argv),
+        "mcp" => Result.Ok(
+            serve.stdio(
+                mcpserver.build(
+                    mcpserver.Target {
+                        host: option(argv, "--host", "127.0.0.1"),
+                        port: parse_int(option(argv, "--port", "5544")).unwrap_or(5544),
+                        user: option(argv, "--user", "app"),
+                        password: env("RAYSQL_PASSWORD").unwrap_or(""),
+                        database: option(argv, "--db", "app")
+                    }
+                )
+            )
+        ),
         "version" => {
             print("raysql ${VERSION}");
             Result.Ok(0)

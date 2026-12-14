@@ -30,6 +30,26 @@ raysql passwd NAME          lee una contraseña de stdin e imprime la línea par
 raysql version
 ```
 
+## MCP
+
+`raysql mcp [--host H] [--port 5544] [--user app] [--db app]` es un servidor
+[MCP](https://modelcontextprotocol.io) por stdio para un asistente o un agente. Se conecta a un
+raysql en marcha por el protocolo de PostgreSQL, como cualquier cliente, con la contraseña de
+`RAYSQL_PASSWORD`, y **solo lee**: cada sentencia pasa antes por el parser de raysql y solo
+siguen `SELECT`, `EXPLAIN` y `SHOW`; lo demás se rechaza sin llegar a la base de datos.
+
+| Herramienta | Qué hace |
+|---|---|
+| `list_tables` | cada tabla con sus columnas (tipo, `not null`, `default`), sus índices y sus filas |
+| `query` | una consulta con parámetros `$1…`; las filas como texto separado por tabuladores (100 por defecto) |
+
+`list_tables` usa `SHOW tables`, que raysql entiende también desde `psql` (no es SQL estándar:
+PostgreSQL lo pregunta a `pg_catalog`, que raysql no tiene).
+
+```sh
+claude mcp add raysql -e RAYSQL_PASSWORD=… -- /ruta/a/raysql mcp --port 5544
+```
+
 ## Estado
 
 | Qué | Estado |
@@ -64,10 +84,11 @@ raysql version
 
 ## Pruebas
 
-9 tests (`make test`, `make test-native`), en VM y nativo: valores y formatos, el motor
+11 tests (`make test`, `make test-native`), en VM y nativo: valores y formatos, el motor
 (restricciones, transacciones concurrentes, conflictos, recuperación, checkpoints), y uno de punta a
 punta por TCP con el cliente `db/postgres` de raylang (SCRAM, parámetros, `pool_tx`, ocho clientes a la
-vez, reinicio). Y cuatro comprobaciones contra el binario:
+vez, reinicio), y dos de `raysql mcp` (lo que se rechaza, y las dos herramientas contra un raysql de
+verdad). Y cuatro comprobaciones contra el binario:
 
 - **`make difftest`**: un PostgreSQL 18 de verdad en Docker (locale C) es el oráculo. Las mismas
   sentencias van por `psql` a los dos, y se comparan las filas (los números como números) y el SQLSTATE
@@ -91,6 +112,7 @@ vez, reinicio). Y cuatro comprobaciones contra el binario:
 ```
 src/main.ray     la línea de órdenes
 src/config.ray   raysql.toml
+src/mcpserver.ray el servidor MCP de solo lectura (`mcp/serve` + `db/postgres` + el parser)
 src/server.ray   el bloqueo del directorio, y una fibra por conexión con el protocolo
 src/pgwire.ray   los mensajes del protocolo v3 y SCRAM-SHA-256 del lado del servidor
 src/engine.ray   el motor: una fibra dueña de la base, sesiones, commit, recuperación, snapshots
