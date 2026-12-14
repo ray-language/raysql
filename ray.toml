@@ -2,8 +2,9 @@
 name = "raysql"
 version = "0.1.0"
 license = "Apache-2.0"
-raylang = "1.27.86"
+raylang = "1.27.134"
 
 [dependencies]
-net = "^0.14.0"
-db = "^0.7.2"
+net = "^0.18.3"
+db = "^0.13.0"
+mcp = "^0.3.2"

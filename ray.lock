@@ -3,12 +3,18 @@
 
 [db]
 url = "https://github.com/ray-language/db"
-ref = "v0.7.2"
-commit = "91fc8149251d0a135c59856c9e434ec1f730f6b5"
-hash = "sha256:2d8c4e2e730031b0af341cde0cf4c7f8a6454b0a75b52564eedf818bde257c5b"
+ref = "v0.13.0"
+commit = "3c1c0e868bae2673a36a3006aa343cb3a7c2d1de"
+hash = "sha256:44d7910b7f372fc07787fe884b8f69b4dcea1853db46a7c543aca77ec5916aca"
+
+[mcp]
+url = "https://github.com/ray-language/mcp"
+ref = "v0.3.2"
+commit = "866071d158e3a6c8103c79a06d044a7ed900b113"
+hash = "sha256:cff657e6a363a9c3d50a3ae869b9a86262b935e5dcf538d70f24ae16e731fbfd"
 
 [net]
 url = "https://github.com/ray-language/net"
-ref = "v0.14.0"
-commit = "a7e9c55b6559b6506e65cc1894de3172fce89235"
-hash = "sha256:06d09beadbfdeb6654207fa1c4f22ed36f45ca6e159c848074b3097516614e83"
+ref = "v0.18.3"
+commit = "7e85378ef1bc7f685640f997fb78d7832ad21ccb"
+hash = "sha256:25b390eb2231d3abeb1a489add9d17539e020da11266bfaafe7fc3483c183464"
