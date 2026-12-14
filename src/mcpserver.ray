@@ -1,0 +1,136 @@
+//! raysql over MCP (`raysql mcp`): an assistant or an agent looks at a running raysql through
+//! the PostgreSQL protocol, like any other client, and only reads. A statement is parsed with
+//! raysql's own parser before it is sent: only SELECT, EXPLAIN and SHOW go through, so the tools
+//! are read-only by construction, not by trust in the model.
+
+import std/crypto;
+import std/hex;
+import std/json;
+import db/postgres;
+from db/rows import Rows;
+import mcp/serve;
+from std/json import Json;
+from mcp/serve import Provider;
+from ast import Stmt;
+from parser import parse_one;
+
+pub const VERSION: string = "0.1.0";
+
+const INSTRUCTIONS: string = `raysql is a SQL database that speaks PostgreSQL's protocol, with its own engine (no pg_catalog). list_tables gives every table with its columns, indexes and row count; query runs one SELECT (or EXPLAIN, or SHOW) and nothing else: writes are refused before they reach the database. Prefer aggregates and LIMIT to reading whole tables.`;
+
+const QUERY_SCHEMA: string = `{"type":"object","properties":{
+"sql":{"type":"string","description":"One SELECT, EXPLAIN SELECT or SHOW statement; $1, $2… for params"},
+"params":{"type":"array","items":{"type":"string"},"description":"Values for $1, $2…, as text"},
+"max_rows":{"type":"integer","minimum":1,"maximum":1000,"description":"Rows to show, default 100"}},
+"required":["sql"]}`;
+
+/// How to reach the database. The password comes from the environment, never the command line.
+pub struct Target {
+    host: string,
+    port: int,
+    user: string,
+    password: string,
+    database: string,
+}
+
+fn connect(t: Target) -> Result<postgres.Conn, string> {
+    let nonce = hex.hex_encode(crypto.random_bytes(18));
+    postgres.connect(t.host, t.port, t.user, t.password, t.database, nonce)
+        .map_err(fn(e: string) -> string { "raysql at ${t.host}:${t.port}: ${e}" })
+}
+
+/// Whether `sql` only reads, by raysql's own parser: "" if so, or why not.
+pub fn refusal(sql: string) -> string {
+    match (parse_one(sql)) {
+        Result.Ok(Stmt.Select(_)) => "",
+        Result.Ok(Stmt.Explain(_)) => "",
+        Result.Ok(Stmt.Show(_)) => "",
+        Result.Ok(Stmt.Empty) => "the statement is empty",
+        Result.Ok(_) => "only SELECT, EXPLAIN and SHOW are allowed here: this tool never writes",
+        Result.Err(e) => "${e.code}: ${e.message}",
+    }
+}
+
+fn cell(v: Option<string>) -> string {
+    match (v) {
+        Option.Some(s) => s.replace("\t", " ").replace("\n", " "),
+        Option.None => "NULL",
+    }
+}
+
+/// A result as text: a header line, then one tab-separated line per row.
+pub fn render(r: Rows, max_rows: int) -> string {
+    if (r.columns.len() == 0) {
+        return "(no result columns)";
+    }
+    var out: [string] = [join(r.columns, "\t")];
+    let shown = if (r.rows.len() > max_rows) { r.rows.slice(0, max_rows) } else { r.rows };
+    for row in shown {
+        out.push(join(row.map(cell), "\t"));
+    }
+    let more = if (r.rows.len() > max_rows) { ", showing ${max_rows}" } else { "" };
+    out.push("(${r.rows.len()} row(s)${more})");
+    join(out, "\n")
+}
+
+fn run(t: Target, sql: string, params: [string], max_rows: int) -> Result<string, string> {
+    let c = connect(t)?;
+    let r = postgres.query_rows(c, sql, params);
+    postgres.disconnect(c);
+    Result.Ok(render(r?, max_rows))
+}
+
+pub fn list_tables(t: Target) -> Result<string, string> {
+    let c = connect(t)?;
+    let r = postgres.query_rows(c, "SHOW tables", []);
+    postgres.disconnect(c);
+    let rows = r?.rows;
+    if (rows.len() == 0) {
+        return Result.Ok("No tables.");
+    }
+    var out: [string] = [];
+    for row in rows {
+        out.push("${cell(row[0])} (${cell(row[3])} rows): ${cell(row[1])}");
+        let ix = cell(row[2]);
+        if (ix != "") {
+            out.push("  indexes: ${ix}");
+        }
+    }
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn query(t: Target, args: Json) -> Result<string, string> {
+    let sql = json.get_string(args, "sql").unwrap_or("");
+    let why = refusal(sql);
+    if (why != "") {
+        return Result.Err(why);
+    }
+    let params = json.get_array(args, "params").unwrap_or([]).map(fn(p: Json) -> string {
+        match (p) {
+            Json.JStr(s) => s,
+            _ => json.stringify(p),
+        }
+    });
+    let max_rows = json.get_int(args, "max_rows").unwrap_or(100);
+    run(t, sql, params, if (max_rows < 1) { 1 } else { max_rows })
+}
+
+pub fn build(t: Target) -> Provider {
+    var p = serve.provider("raysql", VERSION);
+    p.instructions = INSTRUCTIONS;
+    serve.read_only_tool(
+        p,
+        "list_tables",
+        "Every table: its columns with types and constraints, its indexes, and how many rows it has.",
+        "",
+        fn(args: Json) -> Result<string, string> { list_tables(t) }
+    );
+    serve.read_only_tool(
+        p,
+        "query",
+        "Runs one SELECT, EXPLAIN SELECT or SHOW and returns the rows as tab-separated text with a header. Anything that writes is refused before it is sent.",
+        QUERY_SCHEMA,
+        fn(args: Json) -> Result<string, string> { query(t, args) }
+    );
+    p
+}

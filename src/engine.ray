@@ -26,6 +26,7 @@ from dml import
 from reply import Reply, failure, done;
 from parser import parse_one;
 import wal;
+import catalog;
 from wal import WalMsg, Record;
 
 pub enum Req {
@@ -300,10 +301,63 @@ fn run_stmt(eng: Engine, sid: int, stmt: Stmt, params: [Value]) -> (Reply, bytes
                 Stmt.CreateIndex(_) => schema(eng, sid, stmt),
                 Stmt.DropIndex(_, _) => schema(eng, sid, stmt),
                 Stmt.Set(_, _) => (done("SET", status(eng, sid)), no_record()),
-                Stmt.Show(name) => (show(name, status(eng, sid)), no_record()),
+                Stmt.Show(name) => if (name.to_lower() == "tables") {
+                    (show_tables(eng.db, status(eng, sid)), no_record())
+                } else {
+                    (show(name, status(eng, sid)), no_record())
+                },
                 _ => query(eng, sid, stmt, params),
             }
         },
+    }
+}
+
+/// The columns of `SHOW tables`.
+const TABLES_COLUMNS: [string] = ["table", "columns", "indexes", "rows"];
+
+fn column_text(c: catalog.Column) -> string {
+    var out = "${c.name} ${if (c.serial) { "bigserial" } else { ty_name(c.ty) }}";
+    if (c.not_null && !c.serial) {
+        out = out + " not null";
+    }
+    if (c.default_sql != "" && !c.serial) {
+        out = out + " default ${c.default_sql}";
+    }
+    out
+}
+
+fn index_text(t: Table, ix: catalog.Index) -> string {
+    let cols = ix.cols.map(fn(i: int) -> string { t.cols[i].name });
+    "${ix.name} (${join(cols, ", ")})${if (ix.unique) { " unique" } else { "" }}"
+}
+
+/// `SHOW tables`: every committed table, by name, with its columns, its indexes and how many
+/// rows it has. Not standard SQL (PostgreSQL asks pg_catalog), but it is what a client that
+/// is not psql needs to know what is there.
+fn show_tables(db: Db, st: string) -> Reply {
+    var rows: [[Value]] = [];
+    for name in db.tables.keys().sort() {
+        let t = db.tables.get(name).unwrap();
+        rows.push(
+            [
+                Value.Text(name),
+                Value.Text(join(t.cols.map(column_text), ", ")),
+                Value.Text(
+                    join(t.indexes.map(fn(ix: catalog.Index) -> string { index_text(t, ix) }), "; ")
+                ),
+                Value.Int(t.rows.len())
+            ]
+        );
+    }
+    Reply {
+        names: TABLES_COLUMNS,
+        tys: [Ty.Text, Ty.Text, Ty.Text, Ty.Int],
+        rows: rows,
+        has_rows: true,
+        tag: "SHOW",
+        error: [],
+        notices: [],
+        status: st
     }
 }
 
@@ -504,7 +558,11 @@ fn describe(eng: Engine, sid: int, stmt: Stmt) -> Desc {
         Stmt.Insert(i) => returning_desc(b, i.table, i.returning),
         Stmt.Update(u) => returning_desc(b, u.table, u.returning),
         Stmt.Delete(d) => returning_desc(b, d.table, d.returning),
-        Stmt.Show(name) => Result.Ok(([name], [Ty.Text], true)),
+        Stmt.Show(name) => if (name.to_lower() == "tables") {
+            Result.Ok((TABLES_COLUMNS, [Ty.Text, Ty.Text, Ty.Text, Ty.Int], true))
+        } else {
+            Result.Ok(([name], [Ty.Text], true))
+        },
         Stmt.Explain(_) => Result.Ok((["QUERY PLAN"], [Ty.Text], true)),
         _ => Result.Ok(([], [], false)),
     };
