@@ -32,11 +32,16 @@ raysql version
 
 ## MCP
 
-`raysql mcp [--host H] [--port 5544] [--user app] [--db app]` es un servidor
+`raysql mcp [--host H] [--port 5544] [--user app] [--db app] [--tables a,b]` es un servidor
 [MCP](https://modelcontextprotocol.io) por stdio para un asistente o un agente. Se conecta a un
 raysql en marcha por el protocolo de PostgreSQL, como cualquier cliente, con la contraseña de
 `RAYSQL_PASSWORD`, y **solo lee**: cada sentencia pasa antes por el parser de raysql y solo
 siguen `SELECT`, `EXPLAIN` y `SHOW`; lo demás se rechaza sin llegar a la base de datos.
+
+Con `--tables`, además, solo se leen esas tablas: el parser recorre la consulta entera (`FROM`,
+joins, subconsultas en cualquier sitio, el otro lado de un `UNION`) y rechaza la que nombra otra;
+`list_tables` solo enseña las permitidas y `SHOW tables` se rechaza. Los nombres sin comillas van en
+minúsculas.
 
 | Herramienta | Qué hace |
 |---|---|
@@ -84,10 +89,10 @@ claude mcp add raysql -e RAYSQL_PASSWORD=… -- /ruta/a/raysql mcp --port 5544
 
 ## Pruebas
 
-11 tests (`make test`, `make test-native`), en VM y nativo: valores y formatos, el motor
+12 tests (`make test`, `make test-native`), en VM y nativo: valores y formatos, el motor
 (restricciones, transacciones concurrentes, conflictos, recuperación, checkpoints), y uno de punta a
 punta por TCP con el cliente `db/postgres` de raylang (SCRAM, parámetros, `pool_tx`, ocho clientes a la
-vez, reinicio), y dos de `raysql mcp` (lo que se rechaza, y las dos herramientas contra un raysql de
+vez, reinicio), y tres de `raysql mcp` (lo que se rechaza, las tablas permitidas, y las dos herramientas contra un raysql de
 verdad). Y cuatro comprobaciones contra el binario:
 
 - **`make difftest`**: un PostgreSQL 18 de verdad en Docker (locale C) es el oráculo. Las mismas

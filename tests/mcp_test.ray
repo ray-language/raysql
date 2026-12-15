@@ -36,6 +36,30 @@ fn refuses_anything_that_writes() {
 }
 
 @test
+fn only_the_allowed_tables_are_read() {
+    let ok = ["orders", "users"];
+    let check = fn(sql: string) -> string { mcpserver.refusal_in(sql, ok) };
+    assert_eq(check("select u.name, o.total from users u join orders o on o.user_id = u.id"), "");
+    assert_eq(check("select 1"), "");
+    assert_eq(check("show server_version"), "");
+    let secret = "not allowed here: secrets (the tables that can be read: orders, users)";
+    assert_eq(check("select * from secrets"), secret);
+    assert_eq(check("select * from users where id in (select user_id from secrets)"), secret);
+    assert_eq(check("select (select max(x) from secrets) as m from users"), secret);
+    assert_eq(check("select * from users where exists (select 1 from secrets s where s.id = users.id)"), secret);
+    assert_eq(check("select name from users union select token from secrets"), secret);
+    assert_eq(check("select * from (select * from secrets) as s"), secret);
+    assert_eq(check("select * from users left join secrets on true"), secret);
+    assert_eq(check("explain select * from secrets"), secret);
+    assert_eq(check("select case when 1 = (select count(*) from secrets) then 1 end"), secret);
+    assert_eq(check("select * from users order by (select count(*) from secrets)"), secret);
+    assert_eq(check("select * from SECRETS, Keys").replace("secrets, keys", "*"), "not allowed here: * (the tables that can be read: orders, users)");
+    assert(check("show tables").contains("list_tables"));
+    assert(check("delete from users").contains("never writes"));
+    assert_eq(mcpserver.refusal_in("show tables", []), "");
+}
+
+@test
 fn an_agent_lists_tables_and_reads() {
     let dir = fs.make_temp_dir("raysql-mcp").unwrap();
     var cfg = config.defaults();
@@ -60,7 +84,8 @@ fn an_agent_lists_tables_and_reads() {
             port: s.port,
             user: "app",
             password: "s3cret",
-            database: "app"
+            database: "app",
+            tables: []
         }
     );
     let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
@@ -105,12 +130,32 @@ fn an_agent_lists_tables_and_reads() {
             port: s.port,
             user: "app",
             password: "wrong",
-            database: "app"
+            database: "app",
+            tables: []
         }
     );
     let (denied, denied_failed) = call(wrong, "list_tables", "{}");
     assert(denied_failed);
     assert(denied.starts_with("raysql at 127.0.0.1:"));
+
+    let narrow = mcpserver.build(
+        mcpserver.Target {
+            host: "127.0.0.1",
+            port: s.port,
+            user: "app",
+            password: "s3cret",
+            database: "app",
+            tables: ["users"]
+        }
+    );
+    let (only, _) = call(narrow, "list_tables", "{}");
+    assert(only.starts_with("users (2 rows)"));
+    assert(!only.contains("orders"));
+    let (kept_out, kept_failed) = call(narrow, "query", `{"sql":"select count(*) from orders"}`);
+    assert(kept_failed);
+    assert(kept_out.contains("not allowed here: orders"));
+    let (fine, _) = call(narrow, "query", `{"sql":"select count(*) as n from users"}`);
+    assert_eq(fine, "n\n2\n(1 row(s))");
     postgres.disconnect(c);
     server.stop(s);
     fs.remove_all(dir);

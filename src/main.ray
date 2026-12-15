@@ -16,9 +16,10 @@ fn usage() -> string {
 
   raysql serve [--config raysql.toml]
   raysql passwd NAME          reads a password from stdin, prints a [users] entry
-  raysql mcp [--host H] [--port 5544] [--user app] [--db app]
+  raysql mcp [--host H] [--port 5544] [--user app] [--db app] [--tables a,b]
                               MCP over stdio for an agent: tables and read-only queries
-                              (the password comes from RAYSQL_PASSWORD)
+                              (the password comes from RAYSQL_PASSWORD); with --tables,
+                              only those tables can be read
   raysql version
 `
 }
@@ -83,7 +84,11 @@ fn main() -> int {
                         port: parse_int(option(argv, "--port", "5544")).unwrap_or(5544),
                         user: option(argv, "--user", "app"),
                         password: env("RAYSQL_PASSWORD").unwrap_or(""),
-                        database: option(argv, "--db", "app")
+                        database: option(argv, "--db", "app"),
+                        tables: option(argv, "--tables", "")
+                            .split(",")
+                            .map(fn(x: string) -> string { x.trim() })
+                            .filter(fn(x: string) -> bool { x != "" })
                     }
                 )
             )

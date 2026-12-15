@@ -11,7 +11,7 @@ from db/rows import Rows;
 import mcp/serve;
 from std/json import Json;
 from mcp/serve import Provider;
-from ast import Stmt;
+from ast import Expr, SelItem, Select, Stmt;
 from parser import parse_one;
 
 pub const VERSION: string = "0.1.0";
@@ -31,6 +31,8 @@ pub struct Target {
     user: string,
     password: string,
     database: string,
+    /// The only tables that may be read ([] = all of them).
+    tables: [string],
 }
 
 fn connect(t: Target) -> Result<postgres.Conn, string> {
@@ -39,12 +41,93 @@ fn connect(t: Target) -> Result<postgres.Conn, string> {
         .map_err(fn(e: string) -> string { "raysql at ${t.host}:${t.port}: ${e}" })
 }
 
+fn in_exprs(es: [Expr]) -> [string] {
+    var out: [string] = [];
+    for e in es {
+        out = out + in_expr(e);
+    }
+    out
+}
+
+fn in_expr(e: Expr) -> [string] {
+    match (e) {
+        Expr.Unary(_, x) => in_expr(x),
+        Expr.Binary(_, a, b) => in_expr(a) + in_expr(b),
+        Expr.IsNull(x, _) => in_expr(x),
+        Expr.Between(x, lo, hi, _) => in_expr(x) + in_expr(lo) + in_expr(hi),
+        Expr.InList(x, items, _) => in_expr(x) + in_exprs(items),
+        Expr.InSelect(x, sel, _) => in_expr(x) + tables_in(sel),
+        Expr.Exists(sel, _) => tables_in(sel),
+        Expr.Subquery(sel) => tables_in(sel),
+        Expr.Like(x, pat, _, _) => in_expr(x) + in_expr(pat),
+        Expr.Case(operand, whens, thens, other) => in_exprs(operand) + in_exprs(whens) + in_exprs(thens) + in_exprs(other),
+        Expr.Cast(x, _) => in_expr(x),
+        Expr.Func(_, args, _, _) => in_exprs(args),
+        _ => [],
+    }
+}
+
+/// Every table a SELECT reads: in FROM and joins, in subqueries anywhere, and in the other side
+/// of a UNION, EXCEPT or INTERSECT (repeated names included).
+pub fn tables_in(sel: Select) -> [string] {
+    var out: [string] = [];
+    for f in sel.from {
+        if (f.table != "") {
+            out.push(f.table);
+        }
+        out = out + in_exprs(f.on);
+        for sub in f.sub {
+            out = out + tables_in(sub);
+        }
+    }
+    for item in sel.items {
+        match (item) {
+            SelItem.One(e, _) => out = out + in_expr(e),
+            SelItem.All(_) => { },
+        }
+    }
+    out = out + in_exprs(sel.where_) + in_exprs(sel.group_by) + in_exprs(sel.having);
+    for o in sel.order_by {
+        out = out + in_expr(o.expr);
+    }
+    out = out + in_exprs(sel.limit) + in_exprs(sel.offset);
+    for rhs in sel.set_rhs {
+        out = out + tables_in(rhs);
+    }
+    out
+}
+
+fn outside(sel: Select, allowed: [string]) -> string {
+    var bad: [string] = [];
+    for t in tables_in(sel) {
+        if (!allowed.contains(t) && !bad.contains(t)) {
+            bad.push(t);
+        }
+    }
+    if (bad.len() == 0) {
+        ""
+    } else {
+        "not allowed here: ${join(bad, ", ")} (the tables that can be read: ${join(allowed, ", ")})"
+    }
+}
+
 /// Whether `sql` only reads, by raysql's own parser: "" if so, or why not.
 pub fn refusal(sql: string) -> string {
+    refusal_in(sql, [])
+}
+
+/// Like `refusal`, and with `allowed` not empty, only from those tables (unquoted names are
+/// lower case). SHOW tables is refused then: list_tables shows the allowed ones.
+pub fn refusal_in(sql: string, allowed: [string]) -> string {
+    let all = allowed.len() == 0;
     match (parse_one(sql)) {
-        Result.Ok(Stmt.Select(_)) => "",
-        Result.Ok(Stmt.Explain(_)) => "",
-        Result.Ok(Stmt.Show(_)) => "",
+        Result.Ok(Stmt.Select(sel)) => if (all) { "" } else { outside(sel, allowed) },
+        Result.Ok(Stmt.Explain(sel)) => if (all) { "" } else { outside(sel, allowed) },
+        Result.Ok(Stmt.Show(name)) => if (all || name != "tables") {
+            ""
+        } else {
+            "SHOW tables is not allowed here: list_tables shows the tables that can be read"
+        },
         Result.Ok(Stmt.Empty) => "the statement is empty",
         Result.Ok(_) => "only SELECT, EXPLAIN and SHOW are allowed here: this tool never writes",
         Result.Err(e) => "${e.code}: ${e.message}",
@@ -85,23 +168,26 @@ pub fn list_tables(t: Target) -> Result<string, string> {
     let r = postgres.query_rows(c, "SHOW tables", []);
     postgres.disconnect(c);
     let rows = r?.rows;
-    if (rows.len() == 0) {
-        return Result.Ok("No tables.");
-    }
     var out: [string] = [];
     for row in rows {
+        if (t.tables.len() > 0 && !t.tables.contains(cell(row[0]))) {
+            continue;
+        }
         out.push("${cell(row[0])} (${cell(row[3])} rows): ${cell(row[1])}");
         let ix = cell(row[2]);
         if (ix != "") {
             out.push("  indexes: ${ix}");
         }
     }
+    if (out.len() == 0) {
+        return Result.Ok("No tables.");
+    }
     Result.Ok(join(out, "\n"))
 }
 
 pub fn query(t: Target, args: Json) -> Result<string, string> {
     let sql = json.get_string(args, "sql").unwrap_or("");
-    let why = refusal(sql);
+    let why = refusal_in(sql, t.tables);
     if (why != "") {
         return Result.Err(why);
     }
@@ -117,7 +203,11 @@ pub fn query(t: Target, args: Json) -> Result<string, string> {
 
 pub fn build(t: Target) -> Provider {
     var p = serve.provider("raysql", VERSION);
-    p.instructions = INSTRUCTIONS;
+    p.instructions = if (t.tables.len() == 0) {
+        INSTRUCTIONS
+    } else {
+        INSTRUCTIONS + " Only these tables can be read: ${join(t.tables, ", ")}."
+    };
     serve.read_only_tool(
         p,
         "list_tables",
